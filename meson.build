@@ -9,6 +9,7 @@ openssl_dep = dependency('openssl', version: '>= 3.0', required: true)
 sdeventplus_dep = dependency('sdeventplus')
 sdbusplus_dep = dependency('sdbusplus')
 dbus_interfaces_dep = dependency('phosphor-dbus-interfaces')
+phosphor_logging_dep = dependency('phosphor-logging', required: true)
 
 # ---------------------------------------------------------------------------
 # sdbusplus version detection
@@ -47,6 +48,7 @@ bmc_pairing_manager_dep = declare_dependency(
         openssl_dep,
         boost_dep,
         dbus_interfaces_dep,
+        phosphor_logging_dep,
     ],
     include_directories: ['include'],
 )
@@ -64,8 +66,9 @@ configure_file(
 if get_option('use_tpm_certificate')
     add_project_arguments('-DUSE_TPM_CERTIFICATE', language: 'cpp')
     tss2_esys_dep = dependency('tss2-esys', required: true)
+    tss2_mu_dep = dependency('tss2-mu', required: true)
     bmc_pairing_manager_dep = declare_dependency(
-        dependencies: [bmc_pairing_manager_dep, tss2_esys_dep],
+        dependencies: [bmc_pairing_manager_dep, tss2_esys_dep, tss2_mu_dep],
     )
     message('certificates: using TPM-backed strategy')
 else

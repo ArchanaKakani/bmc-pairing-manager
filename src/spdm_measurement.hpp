@@ -9,6 +9,7 @@
 #include "beastdefs.hpp"
 #include "logger.hpp"
 #include "sdbus_calls.hpp"
+#include "spdm_measurement_validation.hpp"
 
 #include <xyz/openbmc_project/Attestation/MeasurementSet/common.hpp>
 
@@ -140,17 +141,40 @@ inline net::awaitable<bool> validatePlatformCertificate(
 }
 
 /**
- * Get the signed measurement (SPDM slot 1) of one responder.
+ * @brief Retrieves and validates the signed measurement (SPDM slot 1) of a
+ * responder.
  *
- * The platform certificate is validated first. If that fails, processing
- * stops and slot 1 is not requested. Slot 1 must return a certificate and a
- * non-empty measurement.
+ * This function handles the full attestation sequence for a single
+ * MeasurementSet responder:
+ * 1. Validates the platform certificate (SPDM slot 0) via
+ * validatePlatformCertificate(). If validation of the platform certificate
+ * fails, processing halts immediately.
+ * 2. Requests signed measurements (SPDM slot 1) for the default indices {1, 2,
+ * 3, 4} by invoking getSignedMeasurements().
+ * 3. Assures slot 1 has returned a valid certificate and non-empty measurement
+ * data.
+ * 4. Runs pluggable, three-layer hardware validation on the returned
+ * measurement response using spdm_validator::SpdmMeasurementValidator:
+ *    - Layer 0: Base64 decoding, SPDM DSP0274 block parsing, and PCR
+ * reading/matching.
+ *    - Layer 1: Digest signature verification via OpenSSL EVP APIs.
+ *    - Layer 2: TPM quote extraction and signature verification against the
+ * peer's certificate.
  *
- * @return the slot 1 reply, or std::nullopt if processing stopped.
+ * @param[in] conn     Shared pointer to the sdbusplus ASIO D-Bus connection.
+ * @param[in] service  The name of the D-Bus service hosting the MeasurementSet
+ * (e.g. xyz.openbmc_project.Attestation).
+ * @param[in] objPath  The D-Bus object path of the MeasurementSet to query.
+ *
+ * @return A net::awaitable wrapper containing:
+ *         - On success: An optional holding the validated SignedMeasurements
+ * struct.
+ *         - On failure: std::nullopt if slot 0 fails, slot 1 fails, or any
+ * validation layer fails.
  */
-inline net::awaitable<std::optional<SignedMeasurements>> getMeasurement(
-    std::shared_ptr<sdbusplus::asio::connection> conn, std::string service,
-    std::string objPath)
+inline net::awaitable<std::optional<SignedMeasurements>>
+    getAndVerifyMeasurement(std::shared_ptr<sdbusplus::asio::connection> conn,
+                            std::string service, std::string objPath)
 {
     if (!co_await validatePlatformCertificate(conn, service, objPath))
     {
@@ -165,6 +189,18 @@ inline net::awaitable<std::optional<SignedMeasurements>> getMeasurement(
                   objPath);
         co_return std::nullopt;
     }
+
+    spdm_validator::SpdmMeasurementValidator validator;
+    auto report = validator.validate(reply->measurement, reply->opaqueData,
+                                     reply->certPem, reply->hashAlgo,
+                                     reply->signAlgo, measurementSlot);
+    if (!report.overall)
+    {
+        LOG_ERROR("MeasurementFailed: slot 1 measurement validation failed: {}",
+                  report.errorMessage);
+        co_return std::nullopt;
+    }
+
     co_return reply;
 }
 } // namespace spdm_measurement

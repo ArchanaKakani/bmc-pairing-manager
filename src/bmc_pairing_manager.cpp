@@ -1,3 +1,7 @@
+// clang-format off
+#include <phosphor-logging/lg2.hpp>
+// clang-format on
+
 #include "attestation_strategy.hpp"
 #include "bmc_pairing_manager_object.hpp"
 #include "bmcresponder.hpp"

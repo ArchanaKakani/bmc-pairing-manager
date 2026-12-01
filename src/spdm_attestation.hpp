@@ -5,11 +5,39 @@
 #include "sdbus_calls.hpp"
 #include "spdm_measurement.hpp"
 
+#include <xyz/openbmc_project/Attestation/IdentityAuthentication/common.hpp>
+
 #include <memory>
 #include <string>
 
 namespace NSNAME
 {
+namespace spdm_attestation
+{
+using IdentityAuthCommon = sdbusplus::common::xyz::openbmc_project::
+    attestation::IdentityAuthentication;
+
+/**
+ * Publish the attestation outcome on
+ * IdentityAuthentication.ResponderVerificationStatus of the spdmd object.
+ * A failed D-Bus Set is logged and does not change the attestation result.
+ */
+inline net::awaitable<void> setResponderVerificationStatus(
+    std::shared_ptr<sdbusplus::asio::connection> conn, std::string service,
+    std::string objPath, IdentityAuthCommon::VerificationStatus status)
+{
+    auto [ec] = co_await setProperty(
+        *conn, service, objPath, IdentityAuthCommon::interface,
+        IdentityAuthCommon::property_names::responder_verification_status,
+        IdentityAuthCommon::convertVerificationStatusToString(status));
+    if (ec)
+    {
+        LOG_ERROR("Failed to set ResponderVerificationStatus on {}: {}",
+                  objPath, ec.message());
+    }
+}
+} // namespace spdm_attestation
+
 /**
  * Strategy that performs attestation by calling SPDM directly.
  *
@@ -37,8 +65,16 @@ struct SpdmAttestationStrategy
                 LOG_ERROR("No owning service for {}", objPath);
                 co_return false;
             }
-            auto measurement = co_await spdm_measurement::getMeasurement(
-                conn, serviceMap.begin()->first, objPath);
+            const auto& service = serviceMap.begin()->first;
+            auto measurement =
+                co_await spdm_measurement::getAndVerifyMeasurement(
+                    conn, service, objPath);
+            co_await spdm_attestation::setResponderVerificationStatus(
+                conn, service, objPath,
+                measurement ? spdm_attestation::IdentityAuthCommon::
+                                  VerificationStatus::Success
+                            : spdm_attestation::IdentityAuthCommon::
+                                  VerificationStatus::Failed);
             if (!measurement)
             {
                 co_return false;
