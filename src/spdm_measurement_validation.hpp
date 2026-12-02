@@ -1,4 +1,5 @@
 #pragma once
+#ifdef USE_SPDM_ATTESTATION
 /**
  * @file spdm_measurement_validation.hpp
  * @brief Inline, header-only pluggable SPDM measurement validator using lg2
@@ -43,6 +44,9 @@
 
 // OpenBMC lg2 Logging
 #include <phosphor-logging/lg2.hpp>
+
+// Shared TPM / OpenSSL helpers (Esys RAII types, EVP_PKEY/BIO smart pointers)
+#include "tpm2_cert_manager.hpp"
 
 namespace spdm_validator
 {
@@ -145,51 +149,14 @@ inline constexpr uint8_t spdmIndexToPcr(uint8_t spdmIndex)
 namespace detail
 {
 
-/**
- * @brief RAII deleter for ESYS_CONTEXT to ensure proper cleanup.
- */
-struct EsysCtxDeleter
-{
-    void operator()(ESYS_CONTEXT* ctx) const
-    {
-        if (ctx)
-        {
-            Esys_Finalize(&ctx);
-        }
-    }
-};
-using EsysCtxPtr = std::unique_ptr<ESYS_CONTEXT, EsysCtxDeleter>;
-
-/**
- * @brief Initializes a connection to the system TPM and returns an ESYS_CONTEXT
- * pointer.
- * @return Smart pointer wrapping ESYS_CONTEXT, or empty on initialization
- * failure.
- */
-inline EsysCtxPtr openEsysContext()
-{
-    ESYS_CONTEXT* ctx = nullptr;
-    if (Esys_Initialize(&ctx, nullptr, nullptr) != TSS2_RC_SUCCESS)
-    {
-        return {};
-    }
-    return EsysCtxPtr(ctx);
-}
+// ESYS RAII helpers are shared with Tpm2CertManager (tpm2_cert_manager.hpp).
+template <typename T>
+using EsysPtr = NSNAME::Tpm2CertManager::EsysPtr<T>;
 
 template <typename T, void (*D)(T*)>
 using ssl_ptr = std::unique_ptr<T, decltype(D)>;
-using BIOPtr = ssl_ptr<BIO, BIO_free_all>;
-using EVPPKeyPtr = ssl_ptr<EVP_PKEY, EVP_PKEY_free>;
 using EVPMDCtxPtr = ssl_ptr<EVP_MD_CTX, EVP_MD_CTX_free>;
 
-inline BIOPtr makeBIO(BIO* p)
-{
-    return {p, BIO_free_all};
-}
-inline EVPPKeyPtr makePKey(EVP_PKEY* p)
-{
-    return {p, EVP_PKEY_free};
-}
 inline EVPMDCtxPtr makeMDCtx()
 {
     return {EVP_MD_CTX_new(), EVP_MD_CTX_free};
@@ -222,20 +189,29 @@ inline int b64Val(char c)
  * @param maxBytes Maximum number of bytes to encode (default: 32).
  * @return Formatted hexadecimal string.
  */
-inline std::string hexDump(const uint8_t* buf, size_t len, size_t maxBytes = 32)
+inline std::string hexDump(std::span<const uint8_t> buf, size_t maxBytes = 32)
 {
     std::string out;
-    const size_t n = std::min(len, maxBytes);
+    const size_t n = std::min(buf.size(), maxBytes);
     out.reserve(n * 3);
     for (size_t i = 0; i < n; ++i)
     {
         out += std::format("{:02x}{}", buf[i], (i + 1 < n) ? " " : "");
     }
-    if (len > maxBytes)
+    if (buf.size() > maxBytes)
     {
-        out += std::format(" … ({} bytes total)", len);
+        out += std::format(" … ({} bytes total)", buf.size());
     }
     return out;
+}
+
+inline std::string hexDump(const uint8_t* buf, size_t len, size_t maxBytes = 32)
+{
+    if (buf == nullptr || len == 0)
+    {
+        return {};
+    }
+    return hexDump(std::span<const uint8_t>(buf, len), maxBytes);
 }
 
 /**
@@ -243,11 +219,11 @@ inline std::string hexDump(const uint8_t* buf, size_t len, size_t maxBytes = 32)
  */
 struct quoteDataHdr
 {
-    uint8_t count;      ///< Total number of quote elements in this entry.
-    uint8_t pad[3];     ///< Alignment padding.
-    uint8_t registry;   ///< SPDM registry identifier.
-    uint8_t VendorID;   ///< Length of the vendor ID payload.
-    uint16_t quoteSize; ///< Length of the quote payload (little-endian).
+    uint8_t count{}; ///< Total number of quote elements in this entry.
+    std::array<uint8_t, 3> pad{}; ///< Alignment padding.
+    uint8_t registry{};           ///< SPDM registry identifier.
+    uint8_t VendorID{};           ///< Length of the vendor ID payload.
+    uint16_t quoteSize{}; ///< Length of the quote payload (little-endian).
 };
 
 static_assert(sizeof(quoteDataHdr) == 8);
@@ -262,43 +238,40 @@ class byteReader
 
     bool empty() const
     {
-        return data_.empty();
+        return this->data_.empty();
     }
     size_t size() const
     {
-        return data_.size();
+        return this->data_.size();
     }
 
     template <typename T>
         requires std::is_trivially_copyable_v<T>
     bool read(T& out)
     {
-        if (data_.size() < sizeof(T))
+        if (this->data_.size() < sizeof(T))
         {
             return false;
         }
-        std::memcpy(&out, data_.data(), sizeof(T));
-        data_ = data_.subspan(sizeof(T));
+        std::memcpy(&out, this->data_.data(), sizeof(T));
+        this->data_ = this->data_.subspan(sizeof(T));
         return true;
     }
 
     bool take(size_t n, std::span<const uint8_t>& out)
     {
-        if (data_.size() < n)
+        if (this->data_.size() < n)
         {
             return false;
         }
-        out = data_.first(n);
-        data_ = data_.subspan(n);
+        out = this->data_.first(n);
+        this->data_ = this->data_.subspan(n);
         return true;
     }
 
   private:
-    std::span<const uint8_t> data_;
+    std::span<const uint8_t> data_{};
 };
-
-template <typename T>
-using EsysPtr = std::unique_ptr<T, decltype(&Esys_Free)>;
 
 /**
  * @brief Reads a single local PCR register value using Esys_PCR_Read.
@@ -333,8 +306,8 @@ inline bool readLocalPcr(ESYS_CONTEXT* esysCtx, TPMI_ALG_HASH tpmAlgId,
         Esys_PCR_Read(esysCtx, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
                       &selection, &updateCounter, &rawSelectionOut, &rawValues);
 
-    EsysPtr<TPML_PCR_SELECTION> selectionOut{rawSelectionOut, &Esys_Free};
-    EsysPtr<TPML_DIGEST> values{rawValues, &Esys_Free};
+    EsysPtr<TPML_PCR_SELECTION> selectionOut{rawSelectionOut};
+    EsysPtr<TPML_DIGEST> values{rawValues};
 
     if (rc != TSS2_RC_SUCCESS || !values || values->count == 0)
     {
@@ -424,13 +397,13 @@ inline std::string pcrSelectionLabel(const TPML_PCR_SELECTION& sel)
  * @param pem Public key or certificate PEM string.
  * @return Smart pointer wrapping EVP_PKEY, or empty on failure.
  */
-inline EVPPKeyPtr loadPubKeyFromPem(const std::string& pem)
+inline NSNAME::EVP_PKEYPtr loadPubKeyFromPem(const std::string& pem)
 {
-    auto bio =
-        makeBIO(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+    auto bio = NSNAME::makeBIOPtr(
+        BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
     if (!bio)
     {
-        return makePKey(nullptr);
+        return NSNAME::makeEVPPKeyPtr(nullptr);
     }
 
     EVP_PKEY* key = nullptr;
@@ -455,7 +428,7 @@ inline EVPPKeyPtr loadPubKeyFromPem(const std::string& pem)
         BIO_reset(bio.get());
         key = PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr);
     }
-    return makePKey(key);
+    return NSNAME::makeEVPPKeyPtr(key);
 }
 
 /**
@@ -547,7 +520,8 @@ inline bool verifyQuoteSignature(
     const std::string& tag, ValidationReport& report)
 {
     const TPMI_ALG_HASH hashAlg = hashAlgFromSig(signature);
-    const EVP_MD* hashMd = tpmAlgToEvpMd(hashAlg);
+    const EVP_MD* hashMd = nullptr;
+    hashMd = tpmAlgToEvpMd(hashAlg);
     if (!hashMd)
     {
         lg2::error("{TAG}: unsupported hashAlg {HASH_ALG}", "TAG", tag,
@@ -656,7 +630,7 @@ inline TSS2_RC quoteSchemeForKey(ESYS_CONTEXT* esysCtx, ESYS_TR keyTr,
     const TSS2_RC rc =
         Esys_ReadPublic(esysCtx, keyTr, ESYS_TR_NONE, ESYS_TR_NONE,
                         ESYS_TR_NONE, &rawPublic, nullptr, nullptr);
-    EsysPtr<TPM2B_PUBLIC> keyPublic{rawPublic, &Esys_Free};
+    EsysPtr<TPM2B_PUBLIC> keyPublic{rawPublic};
     if (rc != TSS2_RC_SUCCESS || !keyPublic)
     {
         return rc != TSS2_RC_SUCCESS ? rc : TSS2_ESYS_RC_GENERAL_FAILURE;
@@ -716,12 +690,21 @@ inline bool localQuotePcrDigest(
 
     struct KeyTrGuard
     {
-        ESYS_CONTEXT* ctx;
-        ESYS_TR* tr;
+        ESYS_CONTEXT* ctx = nullptr;
+        ESYS_TR* tr = nullptr;
+
+        KeyTrGuard(ESYS_CONTEXT* c, ESYS_TR* t) : ctx(c), tr(t) {}
         ~KeyTrGuard()
         {
-            Esys_TR_Close(ctx, tr);
+            if (ctx && tr)
+            {
+                Esys_TR_Close(ctx, tr);
+            }
         }
+        KeyTrGuard(const KeyTrGuard&) = delete;
+        KeyTrGuard& operator=(const KeyTrGuard&) = delete;
+        KeyTrGuard(KeyTrGuard&&) = delete;
+        KeyTrGuard& operator=(KeyTrGuard&&) = delete;
     } keyTrGuard{esysCtx, &keyTr};
 
     TPMT_SIG_SCHEME scheme{};
@@ -741,8 +724,8 @@ inline bool localQuotePcrDigest(
     rc = Esys_Quote(esysCtx, keyTr, ESYS_TR_PASSWORD, ESYS_TR_NONE,
                     ESYS_TR_NONE, &qualifyingData, &scheme, &pcrSelection,
                     &rawAttest, &rawSignature);
-    EsysPtr<TPM2B_ATTEST> localAttest{rawAttest, &Esys_Free};
-    EsysPtr<TPMT_SIGNATURE> localSignature{rawSignature, &Esys_Free};
+    EsysPtr<TPM2B_ATTEST> localAttest{rawAttest};
+    EsysPtr<TPMT_SIGNATURE> localSignature{rawSignature};
 
     if (rc != TSS2_RC_SUCCESS || !localAttest)
     {
@@ -928,16 +911,16 @@ class SpdmMeasurementValidator
      * @param slotId         SPDM slot index (0 or 1).
      * @return               Populated ValidationReport.
      */
-    [[nodiscard]] inline ValidationReport validate(
+    [[nodiscard]] static inline ValidationReport validate(
         const std::string& signedMeasB64,
         const std::vector<uint8_t>& opaqueData, const std::string& certPem,
         const std::string& hashAlgo, const std::string& signAlgo,
-        uint8_t slotId = 0) const
+        uint8_t slotId = 0)
     {
         ValidationReport report;
         bool allPcrMatch = true;
 
-        auto esysOwner = detail::openEsysContext();
+        auto esysOwner = NSNAME::Tpm2CertManager::openEsysContext();
         ESYS_CONTEXT* esysCtx = esysOwner.get();
 
         std::vector<uint8_t> raw;
@@ -1059,12 +1042,13 @@ class SpdmMeasurementValidator
      * @param out Vector to populate with decrypted bytes.
      * @return True on success, false if invalid Base64 characters are found.
      */
-    inline bool base64Decode(const std::string& b64,
-                             std::vector<uint8_t>& out) const
+    static inline bool base64Decode(const std::string& b64,
+                                    std::vector<uint8_t>& out)
     {
         out.clear();
         out.reserve((b64.size() / 4) * 3 + 3);
-        int buf = 0, bits = 0;
+        int buf = 0;
+        int bits = 0;
         for (char c : b64)
         {
             if (c == '\n' || c == '\r' || c == ' ')
@@ -1097,8 +1081,8 @@ class SpdmMeasurementValidator
      * @param report Report object to append parsed results and failures.
      * @return True if parsing succeeded, false if any block was malformed.
      */
-    inline bool parseMeasurementBlocks(const std::vector<uint8_t>& raw,
-                                       ValidationReport& report) const
+    static inline bool parseMeasurementBlocks(const std::vector<uint8_t>& raw,
+                                              ValidationReport& report)
     {
         detail::byteReader reader{raw};
         size_t blockCount = 0;
@@ -1175,7 +1159,7 @@ class SpdmMeasurementValidator
      * @param algo Hash algorithm name (e.g. "SHA256").
      * @return TPM algorithm ID.
      */
-    inline uint16_t spdmHashAlgoToTpmAlgId(const std::string& algo) const
+    static inline uint16_t spdmHashAlgoToTpmAlgId(const std::string& algo)
     {
         if (algo == "SHA256")
             return TPM2_ALG_SHA256;
@@ -1191,7 +1175,7 @@ class SpdmMeasurementValidator
      * @param algo Hash algorithm name.
      * @return OpenSSL digest identifier name string.
      */
-    inline const char* spdmHashAlgoToEvpName(const std::string& algo) const
+    static inline const char* spdmHashAlgoToEvpName(const std::string& algo)
     {
         if (algo == "SHA256")
             return "SHA256";
@@ -1212,10 +1196,10 @@ class SpdmMeasurementValidator
      * @param report Report object to populate on failure.
      * @return True if consistency verification succeeded, false on mismatch.
      */
-    inline bool verifySpdmSignature(
+    static inline bool verifySpdmSignature(
         const std::vector<uint8_t>& raw, size_t sigOffset,
         const std::string& certPem, const std::string& signAlgo,
-        ValidationReport& report) const
+        ValidationReport& report)
     {
         auto pubKey = detail::loadPubKeyFromPem(certPem);
         if (!pubKey)
@@ -1249,18 +1233,21 @@ class SpdmMeasurementValidator
         }
 
         const EVP_MD* md = nullptr;
-        if (signAlgo.find("P256") != std::string::npos)
+        if (signAlgo.find("P256") != std::string::npos ||
+            signAlgo.find("2048") != std::string::npos)
+        {
             md = EVP_sha256();
-        else if (signAlgo.find("P384") != std::string::npos)
+        }
+        else if (signAlgo.find("P384") != std::string::npos ||
+                 signAlgo.find("3072") != std::string::npos)
+        {
             md = EVP_sha384();
-        else if (signAlgo.find("P521") != std::string::npos)
+        }
+        else if (signAlgo.find("P521") != std::string::npos ||
+                 signAlgo.find("4096") != std::string::npos)
+        {
             md = EVP_sha512();
-        else if (signAlgo.find("2048") != std::string::npos)
-            md = EVP_sha256();
-        else if (signAlgo.find("3072") != std::string::npos)
-            md = EVP_sha384();
-        else if (signAlgo.find("4096") != std::string::npos)
-            md = EVP_sha512();
+        }
         else
         {
             report.addFailure(
@@ -1292,9 +1279,9 @@ class SpdmMeasurementValidator
      * @param report Report object to populate.
      * @return True if all parsed TPM quotes are valid and matched.
      */
-    inline bool validateTpmQuote(
+    static inline bool validateTpmQuote(
         const std::vector<uint8_t>& opaqueData, const std::string& certPem,
-        ESYS_CONTEXT* esysCtx, uint8_t slotId, ValidationReport& report) const
+        ESYS_CONTEXT* esysCtx, uint8_t slotId, ValidationReport& report)
     {
         if (!esysCtx)
         {
@@ -1407,3 +1394,4 @@ class SpdmMeasurementValidator
 };
 
 } // namespace spdm_validator
+#endif // USE_SPDM_ATTESTATION

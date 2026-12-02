@@ -1119,6 +1119,20 @@ class Tpm2CertManager
         }
     };
     using EsysContextPtr = std::unique_ptr<ESYS_CONTEXT, EsysContextDeleter>;
+
+    /**
+     * @brief Open an ESAPI connection to the system TPM.
+     * @return Owning pointer to the ESYS_CONTEXT, or empty on failure.
+     */
+    static EsysContextPtr openEsysContext()
+    {
+        ESYS_CONTEXT* rawCtx = nullptr;
+        if (Esys_Initialize(&rawCtx, nullptr, nullptr) != TSS2_RC_SUCCESS)
+        {
+            return {};
+        }
+        return EsysContextPtr(rawCtx);
+    }
 #endif
 
     static boost::system::error_code readCertificateFromTPMNV(
@@ -1138,14 +1152,13 @@ class Tpm2CertManager
         }
         auto nvHandle = static_cast<TPMI_RH_NV_INDEX>(parsed);
 
-        ESYS_CONTEXT* rawCtx = nullptr;
-        if (Esys_Initialize(&rawCtx, nullptr, nullptr) != TSS2_RC_SUCCESS)
+        EsysContextPtr ctx = openEsysContext();
+        if (!ctx)
         {
             LOG_ERROR("Failed to initialize ESAPI context");
             return boost::system::errc::make_error_code(
                 boost::system::errc::io_error);
         }
-        EsysContextPtr ctx(rawCtx);
 
         ESYS_TR nv = ESYS_TR_NONE;
         if (Esys_TR_FromTPMPublic(ctx.get(), nvHandle, ESYS_TR_NONE,

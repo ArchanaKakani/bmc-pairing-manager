@@ -1,4 +1,5 @@
 #pragma once
+#ifdef USE_SPDM_ATTESTATION
 /**
  * @file spdm_measurement.hpp
  * @brief Fetches signed SPDM measurements from the responder(s) exposed by
@@ -190,10 +191,9 @@ inline net::awaitable<std::optional<SignedMeasurements>>
         co_return std::nullopt;
     }
 
-    spdm_validator::SpdmMeasurementValidator validator;
-    auto report = validator.validate(reply->measurement, reply->opaqueData,
-                                     reply->certPem, reply->hashAlgo,
-                                     reply->signAlgo, measurementSlot);
+    auto report = spdm_validator::SpdmMeasurementValidator::validate(
+        reply->measurement, reply->opaqueData, reply->certPem, reply->hashAlgo,
+        reply->signAlgo, measurementSlot);
     if (!report.overall)
     {
         LOG_ERROR("MeasurementFailed: slot 1 measurement validation failed: {}",
@@ -205,3 +205,4 @@ inline net::awaitable<std::optional<SignedMeasurements>>
 }
 } // namespace spdm_measurement
 } // namespace NSNAME
+#endif // USE_SPDM_ATTESTATION
