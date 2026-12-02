@@ -1,4 +1,6 @@
-if (get_option('attestation_stub') == true)
+if (get_option('attestation_stub') == true and not get_option(
+    'use_spdm_attestation',
+))
     subdir('attestationd')
 endif
 

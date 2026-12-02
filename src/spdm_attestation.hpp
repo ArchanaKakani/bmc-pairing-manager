@@ -1,4 +1,5 @@
 #pragma once
+#ifdef USE_SPDM_ATTESTATION
 #include "beastdefs.hpp"
 #include "dbusproperty_watcher.hpp"
 #include "logger.hpp"
@@ -8,7 +9,9 @@
 #include <com/ibm/Attestation/SecureExchange/SecureExchange/common.hpp>
 #include <xyz/openbmc_project/Attestation/IdentityAuthentication/common.hpp>
 
+#include <format>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace NSNAME
@@ -23,6 +26,14 @@ using SecureExchangeCommon =
 /** @brief D-Bus object path on which spdmd hosts ExchangeAppData. */
 constexpr auto secureExchangePath =
     "/com/ibm/Attestation/SecureExchange/SecureExchange";
+
+/**
+ * SecureDataExchanged is emitted by the SPDM responder (spdm-emu oem_ibm lib)
+ * on the responder BMC after it stores the exchanged application data.
+ */
+constexpr auto secureDataExchangedPath = "/org/dmtf/SecureExchange";
+constexpr auto secureDataExchangedIntf = "org.dmtf.SecureExchange";
+constexpr auto secureDataExchangedSignal = "SecureDataExchanged";
 
 /**
  * Publish the attestation outcome on
@@ -127,13 +138,42 @@ struct SpdmAttestationStrategy
         co_return true;
     }
 
+    /**
+     * Responder side: the requester's ExchangeAppData completed once the
+     * SecureDataExchanged signal is emitted. Report it to @c handler as a
+     * successful attestation (true).
+     */
     static void watchAttestationState(
-        [[maybe_unused]] net::io_context& ioc,
-        [[maybe_unused]] const std::shared_ptr<sdbusplus::asio::connection>&
-            conn,
-        [[maybe_unused]] WatchHandler<bool> auto handler)
+        net::io_context& ioc,
+        const std::shared_ptr<sdbusplus::asio::connection>& conn,
+        WatchHandler<bool> auto handler)
     {
-        LOG_ERROR("SPDM attestation state watcher is not implemented");
+        LOG_INFO("Watching {} signal on {} ({})",
+                 spdm_attestation::secureDataExchangedSignal,
+                 spdm_attestation::secureDataExchangedIntf,
+                 spdm_attestation::secureDataExchangedPath);
+        DbusSignalWatcher<sdbusplus::message_t>::watch(
+            ioc, conn,
+            [handler =
+                 std::move(handler)](boost::system::error_code ec,
+                                     std::optional<sdbusplus::message_t> msg) {
+                if (ec || !msg)
+                {
+                    LOG_ERROR("{} watch failed: {}",
+                              spdm_attestation::secureDataExchangedSignal,
+                              ec.message());
+                    return handler(ec, std::nullopt);
+                }
+                LOG_INFO("{} signal received on {} - attestation succeeded",
+                         spdm_attestation::secureDataExchangedSignal,
+                         spdm_attestation::secureDataExchangedIntf);
+                return handler(ec, std::optional<bool>(true));
+            },
+            std::format("type='signal',path='{}',interface='{}',member='{}'",
+                        spdm_attestation::secureDataExchangedPath,
+                        spdm_attestation::secureDataExchangedIntf,
+                        spdm_attestation::secureDataExchangedSignal));
     }
 };
 } // namespace NSNAME
+#endif // USE_SPDM_ATTESTATION

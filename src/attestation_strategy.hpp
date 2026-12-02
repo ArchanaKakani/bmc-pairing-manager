@@ -3,7 +3,10 @@
 #include "dbusproperty_watcher.hpp"
 #include "logger.hpp"
 #include "sdbus_calls.hpp"
+
+#ifdef USE_SPDM_ATTESTATION
 #include "spdm_attestation.hpp"
+#endif
 
 #include <chrono>
 #include <format>

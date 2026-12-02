@@ -1,48 +1,37 @@
 #pragma once
+#ifdef USE_SPDM_ATTESTATION
 /**
  * @file spdm_measurement_validation.hpp
- * @brief Inline, header-only pluggable SPDM measurement validator using lg2
- * logging.
+ * @brief Inline, header-only SPDM measurement validator
  *
- * Combines types, declaration, and implementation into a single header
- * with no external shared-library linking requirements.
- *
- * Layer 0 – Base64 decode, SPDM DSP0274 measurement block parse, per-PCR
- *           comparison using Esys_PCR_Read (libtss2-esys, in-process).
- * Layer 1 – SPDM transcript signature verification via EVP_DigestVerify*.
+ * Layer 0 – Base64 decode and SPDM DSP0274 measurement block parse. The
+ *           per-PCR comparison using Esys_PCR_Read (libtss2-esys, in-process)
+ *           is compiled out unless SPDM_VALIDATE_PCR_COMPARE is defined.
  * Layer 2 – TPM quote extraction from length-prefixed opaque-data frames +
  *           Esys_VerifySignature (in-process, no temp files, no subprocesses).
  */
 
-#include <algorithm>
+#include <openssl/evp.h>
+#include <tss2/tss2_esys.h>
+#include <tss2/tss2_mu.h>
+#include <tss2/tss2_tpm2_types.h>
+
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <format>
-#include <memory>
-#include <optional>
 #include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
-// OpenSSL Headers
-#include <openssl/bio.h>
-#include <openssl/bn.h>
-#include <openssl/ec.h>
-#include <openssl/evp.h>
-#include <openssl/pem.h>
-#include <openssl/rsa.h>
-#include <openssl/x509.h>
-
-// TPM2 Software Stack Headers
-#include <tss2/tss2_esys.h>
-#include <tss2/tss2_mu.h>
-#include <tss2/tss2_tpm2_types.h>
-
-// OpenBMC lg2 Logging
-#include <phosphor-logging/lg2.hpp>
+// Shared logger, TPM / OpenSSL helpers (Esys RAII types, EVP_PKEY smart
+// pointer) and utilities (hexDump, base64Decode)
+#include "logger.hpp"
+#include "tpm2_cert_manager.hpp"
+#include "tpm_handles.hpp"
+#include "utilities.hpp"
 
 namespace spdm_validator
 {
@@ -52,15 +41,15 @@ namespace spdm_validator
  */
 enum class ValidationStatus
 {
-    Ok,                ///< Step completed successfully.
-    Base64DecodeError, ///< Failed to decode the signed-measurement string from
-                       ///< Base64.
-    MalformedBlock,    ///< SPDM measurement block has an invalid structure or
-                       ///< length.
+    Ok,                  ///< Step completed successfully.
+    Base64DecodeError,   ///< Failed to decode the measurement string from
+                         ///< Base64.
+    MalformedBlock,      ///< SPDM measurement block has an invalid structure or
+                         ///< length.
     UnsupportedHashAlgo, ///< Hash algorithm is not supported by OpenSSL or the
                          ///< local TPM.
-    UnsupportedSignAlgo, ///< Signature algorithm is not supported by OpenSSL or
-                         ///< the local TPM.
+    UnsupportedSignAlgo, ///< TPM quote signature algorithm or key type is not
+                         ///< supported by OpenSSL or the local TPM.
     PcrOutOfRange, ///< Derived PCR register index exceeds the maximum allowed
                    ///< TPM PCR index.
     PcrReadError,  ///< Esys_PCR_Read failed to read a PCR value from the local
@@ -69,14 +58,13 @@ enum class ValidationStatus
                    ///< register value.
     CertInvalid,   ///< Responder certificate (certPem) is invalid or cannot be
                    ///< parsed.
-    SignatureInvalid,    ///< Certificate key type or signature algorithm check
-                         ///< failed.
-    OpaqueDataMalformed, ///< Opaque-data frame cannot be unmarshalled or
-                         ///< parsed.
-    QuoteVerifyError,    ///< Verification of the TPM quote via
-                         ///< Esys_VerifySignature failed.
-    QuoteNonceMismatch,  ///< Nonce inside the TPM quote does not match the
-                         ///< expected value.
+    OpaqueDataMalformed,    ///< Opaque-data frame cannot be unmarshalled or
+                            ///< parsed.
+    QuoteMissing,           ///< No opaque data (TPM quote) was returned.
+    QuoteVerifyError,       ///< Verification of the TPM quote via
+                            ///< Esys_VerifySignature failed.
+    QuoteNonceMismatch,     ///< Nonce inside the TPM quote does not match the
+                            ///< expected value.
     QuotePcrDigestMismatch, ///< PCR digest in the quote differs from the local
                             ///< Esys_Quote digest.
 };
@@ -101,11 +89,10 @@ struct PcrComparison
 struct ValidationReport
 {
     std::vector<PcrComparison>
-        pcrResults;             ///< PCR value comparison records (Layer 0).
-    bool signatureValid{false}; ///< True if Layer 1 validation passed.
-    bool quoteValid{true};    ///< True if Layer 2 TPM quote signature verified.
+        pcrResults;           ///< PCR value comparison records (Layer 0).
+    bool quoteValid{false};   ///< True if Layer 2 TPM quote signature verified.
     bool quotePcrDigestMatch{
-        true};                ///< True if Layer 2 TPM quote PCR digest matched.
+        false};               ///< True if Layer 2 TPM quote PCR digest matched.
     bool overall{false};      ///< True only when all applicable layers pass.
     std::string errorMessage; ///< Semicolon-separated human-readable failure
                               ///< descriptions.
@@ -145,109 +132,20 @@ inline constexpr uint8_t spdmIndexToPcr(uint8_t spdmIndex)
 namespace detail
 {
 
-/**
- * @brief RAII deleter for ESYS_CONTEXT to ensure proper cleanup.
- */
-struct EsysCtxDeleter
-{
-    void operator()(ESYS_CONTEXT* ctx) const
-    {
-        if (ctx)
-        {
-            Esys_Finalize(&ctx);
-        }
-    }
-};
-using EsysCtxPtr = std::unique_ptr<ESYS_CONTEXT, EsysCtxDeleter>;
-
-/**
- * @brief Initializes a connection to the system TPM and returns an ESYS_CONTEXT
- * pointer.
- * @return Smart pointer wrapping ESYS_CONTEXT, or empty on initialization
- * failure.
- */
-inline EsysCtxPtr openEsysContext()
-{
-    ESYS_CONTEXT* ctx = nullptr;
-    if (Esys_Initialize(&ctx, nullptr, nullptr) != TSS2_RC_SUCCESS)
-    {
-        return {};
-    }
-    return EsysCtxPtr(ctx);
-}
-
-template <typename T, void (*D)(T*)>
-using ssl_ptr = std::unique_ptr<T, decltype(D)>;
-using BIOPtr = ssl_ptr<BIO, BIO_free_all>;
-using EVPPKeyPtr = ssl_ptr<EVP_PKEY, EVP_PKEY_free>;
-using EVPMDCtxPtr = ssl_ptr<EVP_MD_CTX, EVP_MD_CTX_free>;
-
-inline BIOPtr makeBIO(BIO* p)
-{
-    return {p, BIO_free_all};
-}
-inline EVPPKeyPtr makePKey(EVP_PKEY* p)
-{
-    return {p, EVP_PKEY_free};
-}
-inline EVPMDCtxPtr makeMDCtx()
-{
-    return {EVP_MD_CTX_new(), EVP_MD_CTX_free};
-}
-
-/**
- * @brief Decodes a single base64 character to its corresponding 6-bit value.
- * @param c Base64 character.
- * @return Value between 0 and 63, or -1 if the character is invalid.
- */
-inline int b64Val(char c)
-{
-    if (c >= 'A' && c <= 'Z')
-        return c - 'A';
-    if (c >= 'a' && c <= 'z')
-        return c - 'a' + 26;
-    if (c >= '0' && c <= '9')
-        return c - '0' + 52;
-    if (c == '+')
-        return 62;
-    if (c == '/')
-        return 63;
-    return -1;
-}
-
-/**
- * @brief Hex-encodes up to `maxBytes` of a byte buffer for logs.
- * @param buf Pointer to the byte array.
- * @param len Number of bytes to print.
- * @param maxBytes Maximum number of bytes to encode (default: 32).
- * @return Formatted hexadecimal string.
- */
-inline std::string hexDump(const uint8_t* buf, size_t len, size_t maxBytes = 32)
-{
-    std::string out;
-    const size_t n = std::min(len, maxBytes);
-    out.reserve(n * 3);
-    for (size_t i = 0; i < n; ++i)
-    {
-        out += std::format("{:02x}{}", buf[i], (i + 1 < n) ? " " : "");
-    }
-    if (len > maxBytes)
-    {
-        out += std::format(" … ({} bytes total)", len);
-    }
-    return out;
-}
+// ESYS RAII helpers are shared with Tpm2CertManager (tpm2_cert_manager.hpp).
+template <typename T>
+using EsysPtr = NSNAME::Tpm2CertManager::EsysPtr<T>;
 
 /**
  * @brief Layout matching the alignment of processMeasurementData quote headers.
  */
 struct quoteDataHdr
 {
-    uint8_t count;      ///< Total number of quote elements in this entry.
-    uint8_t pad[3];     ///< Alignment padding.
-    uint8_t registry;   ///< SPDM registry identifier.
-    uint8_t VendorID;   ///< Length of the vendor ID payload.
-    uint16_t quoteSize; ///< Length of the quote payload (little-endian).
+    uint8_t count{}; ///< Total number of quote elements in this entry.
+    std::array<uint8_t, 3> pad{}; ///< Alignment padding.
+    uint8_t registry{};           ///< SPDM registry identifier.
+    uint8_t VendorID{};           ///< Length of the vendor ID payload.
+    uint16_t quoteSize{}; ///< Length of the quote payload (little-endian).
 };
 
 static_assert(sizeof(quoteDataHdr) == 8);
@@ -262,44 +160,42 @@ class byteReader
 
     bool empty() const
     {
-        return data_.empty();
+        return this->data_.empty();
     }
     size_t size() const
     {
-        return data_.size();
+        return this->data_.size();
     }
 
     template <typename T>
         requires std::is_trivially_copyable_v<T>
     bool read(T& out)
     {
-        if (data_.size() < sizeof(T))
+        if (this->data_.size() < sizeof(T))
         {
             return false;
         }
-        std::memcpy(&out, data_.data(), sizeof(T));
-        data_ = data_.subspan(sizeof(T));
+        std::memcpy(&out, this->data_.data(), sizeof(T));
+        this->data_ = this->data_.subspan(sizeof(T));
         return true;
     }
 
     bool take(size_t n, std::span<const uint8_t>& out)
     {
-        if (data_.size() < n)
+        if (this->data_.size() < n)
         {
             return false;
         }
-        out = data_.first(n);
-        data_ = data_.subspan(n);
+        out = this->data_.first(n);
+        this->data_ = this->data_.subspan(n);
         return true;
     }
 
   private:
-    std::span<const uint8_t> data_;
+    std::span<const uint8_t> data_{};
 };
 
-template <typename T>
-using EsysPtr = std::unique_ptr<T, decltype(&Esys_Free)>;
-
+#ifdef SPDM_VALIDATE_PCR_COMPARE
 /**
  * @brief Reads a single local PCR register value using Esys_PCR_Read.
  * @param esysCtx Initialized ESYS_CONTEXT.
@@ -333,8 +229,8 @@ inline bool readLocalPcr(ESYS_CONTEXT* esysCtx, TPMI_ALG_HASH tpmAlgId,
         Esys_PCR_Read(esysCtx, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
                       &selection, &updateCounter, &rawSelectionOut, &rawValues);
 
-    EsysPtr<TPML_PCR_SELECTION> selectionOut{rawSelectionOut, &Esys_Free};
-    EsysPtr<TPML_DIGEST> values{rawValues, &Esys_Free};
+    EsysPtr<TPML_PCR_SELECTION> selectionOut{rawSelectionOut};
+    EsysPtr<TPML_DIGEST> values{rawValues};
 
     if (rc != TSS2_RC_SUCCESS || !values || values->count == 0)
     {
@@ -345,46 +241,7 @@ inline bool readLocalPcr(ESYS_CONTEXT* esysCtx, TPMI_ALG_HASH tpmAlgId,
     out.assign(digest.buffer, digest.buffer + digest.size);
     return true;
 }
-
-/**
- * @brief Maps a TPM hash algorithm ID to an OpenSSL EVP_MD pointer.
- * @param algId TPM hash algorithm ID.
- * @return OpenSSL digest object, or nullptr if unsupported.
- */
-inline const EVP_MD* tpmAlgToEvpMd(TPMI_ALG_HASH algId)
-{
-    switch (algId)
-    {
-        case TPM2_ALG_SHA256:
-            return EVP_sha256();
-        case TPM2_ALG_SHA384:
-            return EVP_sha384();
-        case TPM2_ALG_SHA512:
-            return EVP_sha512();
-        default:
-            return nullptr;
-    }
-}
-
-/**
- * @brief Identifies the hash algorithm nested inside a TPMT_SIGNATURE object.
- * @param sig TPMT_SIGNATURE object.
- * @return Hash algorithm ID.
- */
-inline TPMI_ALG_HASH hashAlgFromSig(const TPMT_SIGNATURE& sig)
-{
-    switch (sig.sigAlg)
-    {
-        case TPM2_ALG_ECDSA:
-            return sig.signature.ecdsa.hash;
-        case TPM2_ALG_RSASSA:
-            return sig.signature.rsassa.hash;
-        case TPM2_ALG_RSAPSS:
-            return sig.signature.rsapss.hash;
-        default:
-            return TPM2_ALG_NULL;
-    }
-}
+#endif // SPDM_VALIDATE_PCR_COMPARE
 
 /**
  * @brief Generates a display-friendly label representing a PCR selection (e.g.
@@ -419,120 +276,10 @@ inline std::string pcrSelectionLabel(const TPML_PCR_SELECTION& sel)
 }
 
 /**
- * @brief Extracts the public key structure from a PEM certificate or public key
- * string.
- * @param pem Public key or certificate PEM string.
- * @return Smart pointer wrapping EVP_PKEY, or empty on failure.
- */
-inline EVPPKeyPtr loadPubKeyFromPem(const std::string& pem)
-{
-    auto bio =
-        makeBIO(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
-    if (!bio)
-    {
-        return makePKey(nullptr);
-    }
-
-    EVP_PKEY* key = nullptr;
-    X509* cert = nullptr;
-    X509* last = nullptr;
-    while ((cert = PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr)) !=
-           nullptr)
-    {
-        if (last)
-        {
-            X509_free(last);
-        }
-        last = cert;
-    }
-    if (last)
-    {
-        key = X509_get_pubkey(last);
-        X509_free(last);
-    }
-    else
-    {
-        BIO_reset(bio.get());
-        key = PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr);
-    }
-    return makePKey(key);
-}
-
-/**
- * @brief Formulates a TPM2B_PUBLIC template to load an external public key into
- * the TPM.
- * @param pkey Loaded public key.
- * @param hashAlg Cryptographic hash algorithm ID.
- * @param sigAlg Cryptographic signature algorithm ID.
- * @param out TPM2B_PUBLIC template structure to populate.
- * @return True on success, false on unsupported types.
- */
-inline bool buildTpmPublic(EVP_PKEY* pkey, TPMI_ALG_HASH hashAlg,
-                           TPM2_ALG_ID sigAlg, TPM2B_PUBLIC& out)
-{
-    using BigNumPtr = std::unique_ptr<BIGNUM, decltype(&BN_free)>;
-
-    out = {};
-    TPMT_PUBLIC& area = out.publicArea;
-    area.nameAlg = hashAlg;
-    area.objectAttributes = TPMA_OBJECT_SIGN_ENCRYPT | TPMA_OBJECT_USERWITHAUTH;
-
-    const int keyType = EVP_PKEY_base_id(pkey);
-    const int keyBits = EVP_PKEY_bits(pkey);
-
-    if (keyType == EVP_PKEY_EC)
-    {
-        area.type = TPM2_ALG_ECC;
-        auto& ecc = area.parameters.eccDetail;
-        ecc.symmetric.algorithm = TPM2_ALG_NULL;
-        ecc.scheme.scheme = TPM2_ALG_ECDSA;
-        ecc.scheme.details.ecdsa.hashAlg = hashAlg;
-        ecc.kdf.scheme = TPM2_ALG_NULL;
-        if (keyBits <= 256)
-            ecc.curveID = TPM2_ECC_NIST_P256;
-        else if (keyBits <= 384)
-            ecc.curveID = TPM2_ECC_NIST_P384;
-        else
-            ecc.curveID = TPM2_ECC_NIST_P521;
-
-        const EC_KEY* ecKey = EVP_PKEY_get0_EC_KEY(pkey);
-        const EC_POINT* point = EC_KEY_get0_public_key(ecKey);
-        const EC_GROUP* group = EC_KEY_get0_group(ecKey);
-        BigNumPtr x{BN_new(), &BN_free};
-        BigNumPtr y{BN_new(), &BN_free};
-        EC_POINT_get_affine_coordinates_GFp(group, point, x.get(), y.get(),
-                                            nullptr);
-        auto& pub = area.unique.ecc;
-        pub.x.size = static_cast<UINT16>(BN_bn2bin(x.get(), pub.x.buffer));
-        pub.y.size = static_cast<UINT16>(BN_bn2bin(y.get(), pub.y.buffer));
-        lg2::info("responder pubkey X: {PUBKEY_X}", "PUBKEY_X",
-                  hexDump(pub.x.buffer, pub.x.size, 66));
-        lg2::info("responder pubkey Y: {PUBKEY_Y}", "PUBKEY_Y",
-                  hexDump(pub.y.buffer, pub.y.size, 66));
-        return true;
-    }
-
-    if (keyType == EVP_PKEY_RSA)
-    {
-        area.type = TPM2_ALG_RSA;
-        auto& rsa = area.parameters.rsaDetail;
-        rsa.scheme.scheme =
-            (sigAlg == TPM2_ALG_RSAPSS) ? TPM2_ALG_RSAPSS : TPM2_ALG_RSASSA;
-        rsa.scheme.details.rsassa.hashAlg = hashAlg;
-        rsa.keyBits = static_cast<UINT16>(keyBits);
-        rsa.exponent = 0;
-
-        const BIGNUM* modulus = RSA_get0_n(EVP_PKEY_get0_RSA(pkey));
-        auto& pub = area.unique.rsa;
-        pub.size = static_cast<UINT16>(BN_bn2bin(modulus, pub.buffer));
-        return true;
-    }
-
-    return false;
-}
-
-/**
  * @brief Performs signature verification on a TPM quote.
+ *
+ * Uses the generic TPM helpers in Tpm2CertManager; the SPDM-specific report and
+ * logging stay here.
  * @param esysCtx ESYS_CONTEXT.
  * @param certPem Peer certificate PEM.
  * @param attest Received TPM attestation buffer.
@@ -546,12 +293,13 @@ inline bool verifyQuoteSignature(
     const TPM2B_ATTEST& attest, const TPMT_SIGNATURE& signature,
     const std::string& tag, ValidationReport& report)
 {
-    const TPMI_ALG_HASH hashAlg = hashAlgFromSig(signature);
-    const EVP_MD* hashMd = tpmAlgToEvpMd(hashAlg);
+    using Tpm = NSNAME::Tpm2CertManager;
+
+    const TPMI_ALG_HASH hashAlg = Tpm::hashAlgFromSig(signature);
+    const EVP_MD* hashMd = Tpm::tpmAlgToEvpMd(hashAlg);
     if (!hashMd)
     {
-        lg2::error("{TAG}: unsupported hashAlg {HASH_ALG}", "TAG", tag,
-                   "HASH_ALG", lg2::hex, hashAlg);
+        LOG_ERROR("{}: unsupported hashAlg {:#x}", tag, hashAlg);
         report.addFailure(
             ValidationStatus::UnsupportedHashAlgo,
             std::format("{}: unsupported hash sigAlg=0x{:x} "
@@ -561,21 +309,21 @@ inline bool verifyQuoteSignature(
         return false;
     }
 
-    auto pkey = loadPubKeyFromPem(certPem);
+    auto pkey = NSNAME::getPublicKeyFromPem(certPem);
     if (!pkey)
     {
-        lg2::error("{TAG}: public key load FAILED", "TAG", tag);
+        LOG_ERROR("{}: public key load FAILED", tag);
         report.addFailure(ValidationStatus::CertInvalid,
                           "cannot extract public key from certPem (L2)");
         return false;
     }
 
     TPM2B_PUBLIC responderKey{};
-    if (!buildTpmPublic(pkey.get(), hashAlg, signature.sigAlg, responderKey))
+    if (!Tpm::buildTpmPublic(pkey.get(), hashAlg, signature.sigAlg,
+                             responderKey))
     {
-        lg2::error(
-            "{TAG}: unsupported key type {KEY_TYPE} for Esys_LoadExternal",
-            "TAG", tag, "KEY_TYPE", EVP_PKEY_base_id(pkey.get()));
+        LOG_ERROR("{}: unsupported key type {} for Esys_LoadExternal", tag,
+                  EVP_PKEY_base_id(pkey.get()));
         report.addFailure(ValidationStatus::UnsupportedSignAlgo,
                           "unsupported key type for Esys_LoadExternal");
         return false;
@@ -587,8 +335,7 @@ inline bool verifyQuoteSignature(
                           nullptr, &responderKey, ESYS_TR_RH_OWNER, &keyHandle);
     if (rc != TSS2_RC_SUCCESS)
     {
-        lg2::error("{TAG}: Esys_LoadExternal FAILED rc={RC}", "TAG", tag, "RC",
-                   lg2::hex, rc);
+        LOG_ERROR("{}: Esys_LoadExternal FAILED rc={:#x}", tag, rc);
         report.addFailure(
             ValidationStatus::QuoteVerifyError,
             std::format("{}: Esys_LoadExternal rc=0x{:x}", tag, rc));
@@ -601,41 +348,24 @@ inline bool verifyQuoteSignature(
                &digestLen, hashMd, nullptr);
     attestDigest.size = static_cast<UINT16>(digestLen);
 
-    TPMT_TK_VERIFIED* ticket = nullptr;
+    TPMT_TK_VERIFIED* rawTicket = nullptr;
     rc = Esys_VerifySignature(esysCtx, keyHandle, ESYS_TR_NONE, ESYS_TR_NONE,
-                              ESYS_TR_NONE, &attestDigest, &signature, &ticket);
+                              ESYS_TR_NONE, &attestDigest, &signature,
+                              &rawTicket);
+    EsysPtr<TPMT_TK_VERIFIED> ticket{rawTicket};
     Esys_FlushContext(esysCtx, keyHandle);
-    Esys_Free(ticket);
 
     if (rc != TSS2_RC_SUCCESS)
     {
-        lg2::error(
-            "{TAG}: Validate Signature FAILED rc={RC}  attest digest: {DIGEST}",
-            "TAG", tag, "RC", lg2::hex, rc, "DIGEST",
-            hexDump(attestDigest.buffer, attestDigest.size));
+        LOG_ERROR("{}: Validate Signature FAILED rc={:#x}  attest digest: {}",
+                  tag, rc,
+                  NSNAME::hexDump(attestDigest.buffer, attestDigest.size));
         report.addFailure(
             ValidationStatus::QuoteVerifyError,
             std::format("{}: Esys_VerifySignature rc=0x{:x}", tag, rc));
         return false;
     }
-    lg2::info("{TAG}: Validate Signature PASS", "TAG", tag);
-    return true;
-}
-
-/**
- * @brief Maps slot ID to the persistent TPM quote signing key (AK) handle.
- * @param slotId SPDM slot ID (0 or 1).
- * @param handle Target TPM handle to write.
- * @return True on valid slot ID, false otherwise.
- */
-inline bool signingKeyHandleForSlot(uint8_t slotId, TPM2_HANDLE& handle)
-{
-    constexpr TPM2_HANDLE slotSigningKeyHandle = 0x81000001;
-    if (slotId > 1)
-    {
-        return false;
-    }
-    handle = slotSigningKeyHandle;
+    LOG_INFO("{}: Validate Signature PASS", tag);
     return true;
 }
 
@@ -656,7 +386,7 @@ inline TSS2_RC quoteSchemeForKey(ESYS_CONTEXT* esysCtx, ESYS_TR keyTr,
     const TSS2_RC rc =
         Esys_ReadPublic(esysCtx, keyTr, ESYS_TR_NONE, ESYS_TR_NONE,
                         ESYS_TR_NONE, &rawPublic, nullptr, nullptr);
-    EsysPtr<TPM2B_PUBLIC> keyPublic{rawPublic, &Esys_Free};
+    EsysPtr<TPM2B_PUBLIC> keyPublic{rawPublic};
     if (rc != TSS2_RC_SUCCESS || !keyPublic)
     {
         return rc != TSS2_RC_SUCCESS ? rc : TSS2_ESYS_RC_GENERAL_FAILURE;
@@ -681,7 +411,7 @@ inline TSS2_RC quoteSchemeForKey(ESYS_CONTEXT* esysCtx, ESYS_TR keyTr,
 /**
  * @brief Generates a local TPM quote and returns its PCR digest (Layer 2).
  * @param esysCtx ESYS_CONTEXT.
- * @param slotId SPDM slot ID.
+ * @param keyHandle Persistent TPM handle of the quote signing key.
  * @param pcrSelection Selected PCR registers.
  * @param tag Log identity prefix.
  * @param report Validation report to populate on error.
@@ -689,39 +419,39 @@ inline TSS2_RC quoteSchemeForKey(ESYS_CONTEXT* esysCtx, ESYS_TR keyTr,
  * @return True on success, false on failure.
  */
 inline bool localQuotePcrDigest(
-    ESYS_CONTEXT* esysCtx, uint8_t slotId,
+    ESYS_CONTEXT* esysCtx, TPM2_HANDLE keyHandle,
     const TPML_PCR_SELECTION& pcrSelection, const std::string& tag,
     ValidationReport& report, TPM2B_DIGEST& pcrDigest)
 {
-    TPM2_HANDLE keyHandle = 0;
-    if (!signingKeyHandleForSlot(slotId, keyHandle))
-    {
-        report.addFailure(ValidationStatus::QuoteVerifyError,
-                          std::format("{}: invalid slotId {} (expected 0 or 1)",
-                                      tag, slotId));
-        return false;
-    }
-
     ESYS_TR keyTr = ESYS_TR_NONE;
     TSS2_RC rc = Esys_TR_FromTPMPublic(esysCtx, keyHandle, ESYS_TR_NONE,
                                        ESYS_TR_NONE, ESYS_TR_NONE, &keyTr);
     if (rc != TSS2_RC_SUCCESS)
     {
         report.addFailure(ValidationStatus::QuoteVerifyError,
-                          std::format("{}: slot {} signing key 0x{:x} not "
+                          std::format("{}: signing key 0x{:x} not "
                                       "found rc=0x{:x}",
-                                      tag, slotId, keyHandle, rc));
+                                      tag, keyHandle, rc));
         return false;
     }
 
     struct KeyTrGuard
     {
-        ESYS_CONTEXT* ctx;
-        ESYS_TR* tr;
+        ESYS_CONTEXT* ctx = nullptr;
+        ESYS_TR* tr = nullptr;
+
+        KeyTrGuard(ESYS_CONTEXT* c, ESYS_TR* t) : ctx(c), tr(t) {}
         ~KeyTrGuard()
         {
-            Esys_TR_Close(ctx, tr);
+            if (ctx && tr)
+            {
+                Esys_TR_Close(ctx, tr);
+            }
         }
+        KeyTrGuard(const KeyTrGuard&) = delete;
+        KeyTrGuard& operator=(const KeyTrGuard&) = delete;
+        KeyTrGuard(KeyTrGuard&&) = delete;
+        KeyTrGuard& operator=(KeyTrGuard&&) = delete;
     } keyTrGuard{esysCtx, &keyTr};
 
     TPMT_SIG_SCHEME scheme{};
@@ -729,9 +459,9 @@ inline bool localQuotePcrDigest(
     if (rc != TSS2_RC_SUCCESS)
     {
         report.addFailure(ValidationStatus::QuoteVerifyError,
-                          std::format("{}: slot {} Esys_ReadPublic(0x{:x}) "
+                          std::format("{}: Esys_ReadPublic(0x{:x}) "
                                       "rc=0x{:x}",
-                                      tag, slotId, keyHandle, rc));
+                                      tag, keyHandle, rc));
         return false;
     }
 
@@ -741,15 +471,13 @@ inline bool localQuotePcrDigest(
     rc = Esys_Quote(esysCtx, keyTr, ESYS_TR_PASSWORD, ESYS_TR_NONE,
                     ESYS_TR_NONE, &qualifyingData, &scheme, &pcrSelection,
                     &rawAttest, &rawSignature);
-    EsysPtr<TPM2B_ATTEST> localAttest{rawAttest, &Esys_Free};
-    EsysPtr<TPMT_SIGNATURE> localSignature{rawSignature, &Esys_Free};
+    EsysPtr<TPM2B_ATTEST> localAttest{rawAttest};
+    EsysPtr<TPMT_SIGNATURE> localSignature{rawSignature};
 
     if (rc != TSS2_RC_SUCCESS || !localAttest)
     {
-        lg2::error(
-            "{TAG}: local Esys_Quote FAILED rc={RC}  slot={SLOT} signingKey={KEY_HANDLE}",
-            "TAG", tag, "RC", lg2::hex, rc, "SLOT", slotId, "KEY_HANDLE",
-            lg2::hex, keyHandle);
+        LOG_ERROR("{}: local Esys_Quote FAILED rc={:#x}  signingKey={:#x}", tag,
+                  rc, keyHandle);
         report.addFailure(
             ValidationStatus::QuoteVerifyError,
             std::format("{}: Esys_Quote (local) rc=0x{:x}", tag, rc));
@@ -762,8 +490,7 @@ inline bool localQuotePcrDigest(
         localAttest->attestationData, localAttest->size, &consumed, &localInfo);
     if (rc != TSS2_RC_SUCCESS)
     {
-        lg2::error("{TAG}: local TPMS_ATTEST unmarshal FAILED rc={RC}", "TAG",
-                   tag, "RC", lg2::hex, rc);
+        LOG_ERROR("{}: local TPMS_ATTEST unmarshal FAILED rc={:#x}", tag, rc);
         report.addFailure(ValidationStatus::OpaqueDataMalformed,
                           std::format("{}: local TPMS_ATTEST unmarshal "
                                       "rc=0x{:x}",
@@ -772,8 +499,7 @@ inline bool localQuotePcrDigest(
     }
 
     pcrDigest = localInfo.attested.quote.pcrDigest;
-    lg2::info("{TAG}: local quote OK  slot={SLOT} signingKey=0x{KEY_HANDLE:X}",
-              "TAG", tag, "SLOT", slotId, "KEY_HANDLE", keyHandle);
+    LOG_INFO("{}: local quote OK  signingKey={:#x}", tag, keyHandle);
     return true;
 }
 
@@ -781,20 +507,18 @@ inline bool localQuotePcrDigest(
  * @brief Unmarshals and validates one quote entry from the SPDM opaque data.
  * @param esysCtx ESYS_CONTEXT.
  * @param certPem Peer certificate PEM.
- * @param slotId SPDM slot ID.
  * @param quotePayload Received raw quote data.
  * @param opaqueTag Log identification tag.
  * @param report Report output.
  * @return True on success, false on failure.
  */
 inline bool validateQuote(ESYS_CONTEXT* esysCtx, const std::string& certPem,
-                          uint8_t slotId, std::span<const uint8_t> quotePayload,
+                          std::span<const uint8_t> quotePayload,
                           const std::string& opaqueTag,
                           ValidationReport& report)
 {
     auto reportMalformed = [&](const char* what, TSS2_RC rc) {
-        lg2::error("{TAG}: {WHAT} unmarshal FAILED rc={RC}", "TAG", opaqueTag,
-                   "WHAT", what, "RC", lg2::hex, rc);
+        LOG_ERROR("{}: {} unmarshal FAILED rc={:#x}", opaqueTag, what, rc);
         report.addFailure(
             ValidationStatus::OpaqueDataMalformed,
             std::format("{}: {} unmarshal rc=0x{:x}", opaqueTag, what, rc));
@@ -831,10 +555,9 @@ inline bool validateQuote(ESYS_CONTEXT* esysCtx, const std::string& certPem,
     const std::string pcrLabel = pcrSelectionLabel(quotedPcrs);
     const std::string tag = std::format("{} {}", opaqueTag, pcrLabel);
 
-    lg2::info(
-        "{TAG}: Validating TPM_ATTEST and TPM_SIGNATURE  attest={ATTEST_SIZE} bytes sigAlg={SIG_ALG}",
-        "TAG", tag, "ATTEST_SIZE", attest.size, "SIG_ALG", lg2::hex,
-        signature.sigAlg);
+    LOG_INFO("{}: Validating TPM_ATTEST and TPM_SIGNATURE  attest={} bytes "
+             "sigAlg={:#x}",
+             tag, attest.size, signature.sigAlg);
 
     if (!verifyQuoteSignature(esysCtx, certPem, attest, signature, tag, report))
     {
@@ -843,9 +566,8 @@ inline bool validateQuote(ESYS_CONTEXT* esysCtx, const std::string& certPem,
 
     if (attestInfo.magic != TPM2_GENERATED_VALUE)
     {
-        lg2::error("{TAG}: magic {MAGIC} != expected {EXPECTED}", "TAG", tag,
-                   "MAGIC", lg2::hex, attestInfo.magic, "EXPECTED", lg2::hex,
-                   TPM2_GENERATED_VALUE);
+        LOG_ERROR("{}: magic {:#x} != expected {:#x}", tag, attestInfo.magic,
+                  TPM2_GENERATED_VALUE);
         report.addFailure(ValidationStatus::QuoteVerifyError,
                           std::format("{}: TPMS_ATTEST magic mismatch "
                                       "(not TPM-generated)",
@@ -854,9 +576,8 @@ inline bool validateQuote(ESYS_CONTEXT* esysCtx, const std::string& certPem,
     }
     if (attestInfo.type != TPM2_ST_ATTEST_QUOTE)
     {
-        lg2::error("{TAG}: type {TYPE} != TPM2_ST_ATTEST_QUOTE {EXPECTED}",
-                   "TAG", tag, "TYPE", lg2::hex, attestInfo.type, "EXPECTED",
-                   lg2::hex, TPM2_ST_ATTEST_QUOTE);
+        LOG_ERROR("{}: type {:#x} != TPM2_ST_ATTEST_QUOTE {:#x}", tag,
+                  attestInfo.type, TPM2_ST_ATTEST_QUOTE);
         report.addFailure(
             ValidationStatus::QuoteVerifyError,
             std::format("{}: TPMS_ATTEST type=0x{:x} != "
@@ -864,14 +585,14 @@ inline bool validateQuote(ESYS_CONTEXT* esysCtx, const std::string& certPem,
                         tag, static_cast<uint32_t>(attestInfo.type)));
         return false;
     }
-    lg2::info("{TAG}: AK qualifiedSigner ({SIZE} bytes): {SIGNER}", "TAG", tag,
-              "SIZE", attestInfo.qualifiedSigner.size, "SIGNER",
-              hexDump(attestInfo.qualifiedSigner.name,
-                      attestInfo.qualifiedSigner.size));
+    LOG_INFO("{}: AK qualifiedSigner ({} bytes): {}", tag,
+             attestInfo.qualifiedSigner.size,
+             NSNAME::hexDump(attestInfo.qualifiedSigner.name,
+                             attestInfo.qualifiedSigner.size));
 
     TPM2B_DIGEST localPcrDigest{};
-    if (!localQuotePcrDigest(esysCtx, slotId, quotedPcrs, tag, report,
-                             localPcrDigest))
+    if (!localQuotePcrDigest(esysCtx, TPM_QUOTE_SIGNING_KEY_HANDLE, quotedPcrs,
+                             tag, report, localPcrDigest))
     {
         return false;
     }
@@ -882,12 +603,11 @@ inline bool validateQuote(ESYS_CONTEXT* esysCtx, const std::string& certPem,
         std::memcmp(remotePcrDigest.buffer, localPcrDigest.buffer,
                     localPcrDigest.size) == 0;
 
-    lg2::info(
-        "Compare with local quote digest for {PCR_LABEL}: remote={REMOTE} local={LOCAL} -> {RESULT}",
-        "PCR_LABEL", pcrLabel, "REMOTE",
-        hexDump(remotePcrDigest.buffer, remotePcrDigest.size), "LOCAL",
-        hexDump(localPcrDigest.buffer, localPcrDigest.size), "RESULT",
-        digestsMatch ? "MATCH" : "MISMATCH");
+    LOG_INFO("Compare with local quote digest for {}: remote={} local={} -> {}",
+             pcrLabel,
+             NSNAME::hexDump(remotePcrDigest.buffer, remotePcrDigest.size),
+             NSNAME::hexDump(localPcrDigest.buffer, localPcrDigest.size),
+             digestsMatch ? "MATCH" : "MISMATCH");
 
     if (!digestsMatch)
     {
@@ -903,7 +623,7 @@ inline bool validateQuote(ESYS_CONTEXT* esysCtx, const std::string& certPem,
 } // namespace detail
 
 // ---------------------------------------------------------------------------
-// Pluggable SPDM measurement validator class
+// SPDM measurement validator class
 // ---------------------------------------------------------------------------
 class SpdmMeasurementValidator
 {
@@ -918,33 +638,31 @@ class SpdmMeasurementValidator
     SpdmMeasurementValidator& operator=(SpdmMeasurementValidator&&) = default;
 
     /**
-     * @brief Run the full three-layer validation.
+     * @brief Run the measurement validation (Layer 0 parse + Layer 2 quote).
      *
-     * @param signedMeasB64  Base64 string from SPDMGetSignedMeasurements.
+     * @param measurementB64 Base64 measurement blocks from spdmd.
      * @param opaqueData     Length-prefixed frames from spdmd.
      * @param certPem        PEM certificate from the SPDM responder.
-     * @param hashAlgo       Hash algorithm string (e.g. "SHA256").
-     * @param signAlgo       Signing algorithm string (e.g. "ECDSA_P256").
-     * @param slotId         SPDM slot index (0 or 1).
+     * @param hashAlgo       Hash algorithm string (e.g. "SHA256"); only used by
+     *                       the optional PCR comparison.
      * @return               Populated ValidationReport.
      */
-    [[nodiscard]] inline ValidationReport validate(
-        const std::string& signedMeasB64,
+    [[nodiscard]] static inline ValidationReport validate(
+        const std::string& measurementB64,
         const std::vector<uint8_t>& opaqueData, const std::string& certPem,
-        const std::string& hashAlgo, const std::string& signAlgo,
-        uint8_t slotId = 0) const
+        [[maybe_unused]] const std::string& hashAlgo)
     {
         ValidationReport report;
         bool allPcrMatch = true;
 
-        auto esysOwner = detail::openEsysContext();
+        auto esysOwner = NSNAME::Tpm2CertManager::openEsysContext();
         ESYS_CONTEXT* esysCtx = esysOwner.get();
 
         std::vector<uint8_t> raw;
-        if (!base64Decode(signedMeasB64, raw))
+        if (!NSNAME::base64Decode(measurementB64, raw))
         {
             report.addFailure(ValidationStatus::Base64DecodeError,
-                              "base64 decode of signedMeasurements failed");
+                              "base64 decode of measurement failed");
             return report;
         }
 
@@ -953,6 +671,7 @@ class SpdmMeasurementValidator
             return report;
         }
 
+#ifdef SPDM_VALIDATE_PCR_COMPARE
         const uint16_t tpmAlg = spdmHashAlgoToTpmAlgId(hashAlgo);
         if (tpmAlg == 0)
         {
@@ -962,19 +681,22 @@ class SpdmMeasurementValidator
             return report;
         }
 
+        if (report.pcrResults.empty())
+        {
+            report.addFailure(ValidationStatus::MalformedBlock,
+                              "no DMTF measurement blocks to validate");
+            return report;
+        }
+
+        if (!esysCtx)
+        {
+            report.addFailure(ValidationStatus::PcrReadError,
+                              "ESYS_CONTEXT unavailable — cannot read PCRs");
+            return report;
+        }
+
         for (auto& pcr : report.pcrResults)
         {
-            if (!esysCtx)
-            {
-                report.addFailure(ValidationStatus::PcrReadError,
-                                  std::format("ESYS_CONTEXT unavailable — "
-                                              "cannot read PCR {}",
-                                              pcr.pcrRegister));
-                pcr.match = false;
-                allPcrMatch = false;
-                continue;
-            }
-
             if (!detail::readLocalPcr(esysCtx, tpmAlg, pcr.pcrRegister,
                                       pcr.local))
             {
@@ -987,12 +709,11 @@ class SpdmMeasurementValidator
             }
 
             pcr.match = (pcr.received == pcr.local);
-            lg2::info(
-                "PCR{PCR} (SPDM index {INDEX}): remote={REMOTE} local={LOCAL} -> {RESULT}",
-                "PCR", pcr.pcrRegister, "INDEX", pcr.measurementIndex, "REMOTE",
-                detail::hexDump(pcr.received.data(), pcr.received.size()),
-                "LOCAL", detail::hexDump(pcr.local.data(), pcr.local.size()),
-                "RESULT", std::string(pcr.match ? "MATCH" : "MISMATCH"));
+            LOG_INFO("PCR{} (SPDM index {}): remote={} local={} -> {}",
+                     pcr.pcrRegister, pcr.measurementIndex,
+                     NSNAME::hexDump(pcr.received.data(), pcr.received.size()),
+                     NSNAME::hexDump(pcr.local.data(), pcr.local.size()),
+                     pcr.match ? "MATCH" : "MISMATCH");
             if (!pcr.match)
             {
                 allPcrMatch = false;
@@ -1002,106 +723,55 @@ class SpdmMeasurementValidator
                                 pcr.pcrRegister, pcr.measurementIndex));
             }
         }
+#endif // SPDM_VALIDATE_PCR_COMPARE
 
-        if (!verifySpdmSignature(raw, raw.size(), certPem, signAlgo, report))
+        if (opaqueData.empty())
         {
-            report.signatureValid = false;
+            // The TPM quote is the only evidence validated, so a response
+            // without one must be rejected.
+            report.addFailure(ValidationStatus::QuoteMissing,
+                              "no opaque data (TPM quote) returned");
         }
-        else
+        else if (validateTpmQuote(opaqueData, certPem, esysCtx, report))
         {
-            report.signatureValid = true;
-        }
-
-        if (!opaqueData.empty())
-        {
-            report.quoteValid = false;
-            report.quotePcrDigestMatch = false;
-            if (validateTpmQuote(opaqueData, certPem, esysCtx, slotId, report))
-            {
-                report.quoteValid = true;
-                report.quotePcrDigestMatch = true;
-            }
+            report.quoteValid = true;
+            report.quotePcrDigestMatch = true;
         }
 
-        report.overall = allPcrMatch && report.signatureValid &&
-                         report.quoteValid && report.quotePcrDigestMatch;
+        report.overall = allPcrMatch && report.quoteValid &&
+                         report.quotePcrDigestMatch;
 
+#ifdef SPDM_VALIDATE_PCR_COMPARE
         for (const auto& pcr : report.pcrResults)
         {
-            lg2::info("  PCR[{INDEX}] reg={PCR} → {RESULT}", "INDEX",
-                      pcr.measurementIndex, "PCR", pcr.pcrRegister, "RESULT",
-                      std::string(pcr.match ? "MATCH" : "MISMATCH"));
+            LOG_INFO("  PCR[{}] reg={} → {}", pcr.measurementIndex,
+                     pcr.pcrRegister, pcr.match ? "MATCH" : "MISMATCH");
         }
-        lg2::info("  SPDM Signature → {RESULT}", "RESULT",
-                  std::string(report.signatureValid ? "VALID" : "INVALID"));
-        if (!opaqueData.empty())
-        {
-            lg2::info(
-                "  TPM Quote → {QUOTE_RESULT}  PCR Digest → {PCR_RESULT}",
-                "QUOTE_RESULT",
-                std::string(report.quoteValid ? "VALID" : "INVALID"),
-                "PCR_RESULT",
-                std::string(report.quotePcrDigestMatch ? "MATCH" : "MISMATCH"));
-        }
-        lg2::info("  Overall → {RESULT}{DETAIL}", "RESULT",
-                  std::string(report.overall ? "VALID" : "INVALID"), "DETAIL",
-                  report.overall ? ""
-                                 : std::format("  ({})", report.errorMessage));
-        lg2::info("  ─────────────────────────────────────────────────");
+#endif // SPDM_VALIDATE_PCR_COMPARE
+        LOG_INFO("  TPM Quote → {}  PCR Digest → {}",
+                 report.quoteValid ? "VALID" : "INVALID",
+                 report.quotePcrDigestMatch ? "MATCH" : "MISMATCH");
+        LOG_INFO("  Overall → {}{}", report.overall ? "VALID" : "INVALID",
+                 report.overall ? ""
+                                : std::format("  ({})", report.errorMessage));
+        LOG_INFO("  ─────────────────────────────────────────────────");
 
         return report;
     }
 
   private:
     /**
-     * @brief Decodes a Base64-encoded string into a vector of raw bytes.
-     * @param b64 Base64 input string.
-     * @param out Vector to populate with decrypted bytes.
-     * @return True on success, false if invalid Base64 characters are found.
-     */
-    inline bool base64Decode(const std::string& b64,
-                             std::vector<uint8_t>& out) const
-    {
-        out.clear();
-        out.reserve((b64.size() / 4) * 3 + 3);
-        int buf = 0, bits = 0;
-        for (char c : b64)
-        {
-            if (c == '\n' || c == '\r' || c == ' ')
-            {
-                continue;
-            }
-            if (c == '=')
-            {
-                break;
-            }
-            int v = detail::b64Val(c);
-            if (v < 0)
-            {
-                return false;
-            }
-            buf = (buf << 6) | v;
-            bits += 6;
-            if (bits >= 8)
-            {
-                bits -= 8;
-                out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFF));
-            }
-        }
-        return true;
-    }
-
-    /**
      * @brief Parses individual SPDM measurement blocks from the raw stream.
      * @param raw Raw decoded SPDM measurement buffer.
      * @param report Report object to append parsed results and failures.
      * @return True if parsing succeeded, false if any block was malformed.
      */
-    inline bool parseMeasurementBlocks(const std::vector<uint8_t>& raw,
-                                       ValidationReport& report) const
+    static inline bool parseMeasurementBlocks(const std::vector<uint8_t>& raw,
+                                              ValidationReport& report)
     {
         detail::byteReader reader{raw};
         size_t blockCount = 0;
+        bool allBlocksValid = true;
 
         for (; !reader.empty(); ++blockCount)
         {
@@ -1150,6 +820,7 @@ class SpdmMeasurementValidator
                     std::format("block {}: index {} → PCR {} "
                                 "exceeds max {}",
                                 blockCount, index, pcr, TPM2_MAX_PCR_INDEX));
+                allBlocksValid = false;
                 continue;
             }
 
@@ -1166,16 +837,17 @@ class SpdmMeasurementValidator
                               "no measurement blocks found in decoded buffer");
             return false;
         }
-        return true;
+        return allBlocksValid;
     }
 
+#ifdef SPDM_VALIDATE_PCR_COMPARE
     /**
      * @brief Translates an SPDM hash algorithm name string to the corresponding
      * TPM alg ID.
      * @param algo Hash algorithm name (e.g. "SHA256").
      * @return TPM algorithm ID.
      */
-    inline uint16_t spdmHashAlgoToTpmAlgId(const std::string& algo) const
+    static inline uint16_t spdmHashAlgoToTpmAlgId(const std::string& algo)
     {
         if (algo == "SHA256")
             return TPM2_ALG_SHA256;
@@ -1185,102 +857,7 @@ class SpdmMeasurementValidator
             return TPM2_ALG_SHA512;
         return 0;
     }
-
-    /**
-     * @brief Translates an SPDM hash algorithm name string to OpenSSL EVP name.
-     * @param algo Hash algorithm name.
-     * @return OpenSSL digest identifier name string.
-     */
-    inline const char* spdmHashAlgoToEvpName(const std::string& algo) const
-    {
-        if (algo == "SHA256")
-            return "SHA256";
-        if (algo == "SHA384")
-            return "SHA384";
-        if (algo == "SHA512")
-            return "SHA512";
-        return nullptr;
-    }
-
-    /**
-     * @brief Asserts public-key and digest algorithm matching constraint checks
-     * (Layer 1).
-     * @param raw Raw measurement decrypted buffer.
-     * @param sigOffset Offset of signature inside buffer.
-     * @param certPem Peer PEM certificate.
-     * @param signAlgo Expected signature algorithm.
-     * @param report Report object to populate on failure.
-     * @return True if consistency verification succeeded, false on mismatch.
-     */
-    inline bool verifySpdmSignature(
-        const std::vector<uint8_t>& raw, size_t sigOffset,
-        const std::string& certPem, const std::string& signAlgo,
-        ValidationReport& report) const
-    {
-        auto pubKey = detail::loadPubKeyFromPem(certPem);
-        if (!pubKey)
-        {
-            report.addFailure(ValidationStatus::CertInvalid,
-                              "cannot extract public key from certPem");
-            return false;
-        }
-
-        int keyType = EVP_PKEY_base_id(pubKey.get());
-        bool algoMatch = false;
-        if (signAlgo.find("ECDSA") != std::string::npos &&
-            keyType == EVP_PKEY_EC)
-        {
-            algoMatch = true;
-        }
-        if ((signAlgo.find("RSASSA") != std::string::npos ||
-             signAlgo.find("RSAPSS") != std::string::npos) &&
-            keyType == EVP_PKEY_RSA)
-        {
-            algoMatch = true;
-        }
-
-        if (!algoMatch)
-        {
-            report.addFailure(ValidationStatus::SignatureInvalid,
-                              std::format("certPem key type {} does not match "
-                                          "signAlgo '{}'",
-                                          keyType, signAlgo));
-            return false;
-        }
-
-        const EVP_MD* md = nullptr;
-        if (signAlgo.find("P256") != std::string::npos)
-            md = EVP_sha256();
-        else if (signAlgo.find("P384") != std::string::npos)
-            md = EVP_sha384();
-        else if (signAlgo.find("P521") != std::string::npos)
-            md = EVP_sha512();
-        else if (signAlgo.find("2048") != std::string::npos)
-            md = EVP_sha256();
-        else if (signAlgo.find("3072") != std::string::npos)
-            md = EVP_sha384();
-        else if (signAlgo.find("4096") != std::string::npos)
-            md = EVP_sha512();
-        else
-        {
-            report.addFailure(
-                ValidationStatus::UnsupportedSignAlgo,
-                std::format("cannot select digest for signAlgo '{}'",
-                            signAlgo));
-            return false;
-        }
-
-        auto mdCtx = detail::makeMDCtx();
-        if (EVP_DigestVerifyInit(mdCtx.get(), nullptr, md, nullptr,
-                                 pubKey.get()) != 1 ||
-            EVP_DigestVerifyUpdate(mdCtx.get(), raw.data(), sigOffset) != 1)
-        {
-            report.addFailure(ValidationStatus::SignatureInvalid,
-                              "EVP_DigestVerifyInit/Update failed");
-            return false;
-        }
-        return true;
-    }
+#endif // SPDM_VALIDATE_PCR_COMPARE
 
     /**
      * @brief Unmarshals and validates all TPM quotes within the SPDM opaque
@@ -1288,13 +865,12 @@ class SpdmMeasurementValidator
      * @param opaqueData Raw accumulated opaque-data buffer from spdmd.
      * @param certPem Peer certificate PEM.
      * @param esysCtx Initialized ESYS_CONTEXT.
-     * @param slotId Current SPDM slot index (0 or 1).
      * @param report Report object to populate.
      * @return True if all parsed TPM quotes are valid and matched.
      */
-    inline bool validateTpmQuote(
+    static inline bool validateTpmQuote(
         const std::vector<uint8_t>& opaqueData, const std::string& certPem,
-        ESYS_CONTEXT* esysCtx, uint8_t slotId, ValidationReport& report) const
+        ESYS_CONTEXT* esysCtx, ValidationReport& report)
     {
         if (!esysCtx)
         {
@@ -1304,8 +880,8 @@ class SpdmMeasurementValidator
             return false;
         }
 
-        lg2::info("validateTpmQuote: ENTER  accumulatedOpaque={SIZE} bytes",
-                  "SIZE", opaqueData.size());
+        LOG_INFO("validateTpmQuote: ENTER  accumulatedOpaque={} bytes",
+                 opaqueData.size());
 
         detail::byteReader accumulatedOpaque(opaqueData);
         size_t opaqueDataCount = 0;
@@ -1344,11 +920,10 @@ class SpdmMeasurementValidator
                     std::format("{}: truncated quoteDataHdr", opaqueTag));
                 return false;
             }
-            lg2::info(
-                "{TAG}: count={COUNT}  registry=0x{REGISTRY:02X}  VendorID={VENDOR_ID}  quoteSize={QUOTE_SIZE}  opaqueDataSize={OPAQUE_SIZE}",
-                "TAG", opaqueTag, "COUNT", header.count, "REGISTRY",
-                header.registry, "VENDOR_ID", header.VendorID, "QUOTE_SIZE",
-                header.quoteSize, "OPAQUE_SIZE", opaqueDataSize);
+            LOG_INFO("{}: count={}  registry=0x{:02X}  VendorID={}  "
+                     "quoteSize={}  opaqueDataSize={}",
+                     opaqueTag, header.count, header.registry, header.VendorID,
+                     header.quoteSize, opaqueDataSize);
 
             for (uint8_t quoteIdx = 0; quoteIdx < header.count; ++quoteIdx)
             {
@@ -1362,10 +937,8 @@ class SpdmMeasurementValidator
                 }
                 if (!vendorId.empty())
                 {
-                    lg2::info(
-                        "{TAG}: VendorID: {VENDOR_ID}", "TAG", opaqueTag,
-                        "VENDOR_ID",
-                        detail::hexDump(vendorId.data(), vendorId.size()));
+                    LOG_INFO("{}: VendorID: {}", opaqueTag,
+                             NSNAME::hexDump(vendorId.data(), vendorId.size()));
                 }
 
                 std::span<const uint8_t> quotePayload;
@@ -1381,29 +954,28 @@ class SpdmMeasurementValidator
                 }
                 if (quotePayload.empty())
                 {
-                    lg2::info("{TAG}: quoteSize=0 — skip", "TAG", opaqueTag);
+                    LOG_INFO("{}: quoteSize=0 — skip", opaqueTag);
                     continue;
                 }
 
-                lg2::info(
-                    "{TAG}: quote payload {SIZE} bytes: {PAYLOAD}", "TAG",
-                    opaqueTag, "SIZE", quotePayload.size(), "PAYLOAD",
-                    detail::hexDump(quotePayload.data(), quotePayload.size()));
+                LOG_INFO(
+                    "{}: quote payload {} bytes: {}", opaqueTag,
+                    quotePayload.size(),
+                    NSNAME::hexDump(quotePayload.data(), quotePayload.size()));
 
-                if (!detail::validateQuote(esysCtx, certPem, slotId,
-                                           quotePayload, opaqueTag, report))
+                if (!detail::validateQuote(esysCtx, certPem, quotePayload,
+                                           opaqueTag, report))
                 {
                     allQuotesValid = false;
                 }
             }
         }
 
-        lg2::info(
-            "validateTpmQuote: EXIT  opaqueData entries={ENTRIES} overall={RESULT}",
-            "ENTRIES", opaqueDataCount, "RESULT",
-            std::string(allQuotesValid ? "PASS" : "FAIL"));
+        LOG_INFO("validateTpmQuote: EXIT  opaqueData entries={} overall={}",
+                 opaqueDataCount, allQuotesValid ? "PASS" : "FAIL");
         return allQuotesValid;
     }
 };
 
 } // namespace spdm_validator
+#endif // USE_SPDM_ATTESTATION

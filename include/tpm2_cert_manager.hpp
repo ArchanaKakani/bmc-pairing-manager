@@ -1,9 +1,14 @@
 #pragma once
 #include "cert_generator.hpp"
+#include "utilities.hpp"
 
+#include <openssl/bn.h>
+#include <openssl/ec.h>
 #include <openssl/err.h>
+#include <openssl/obj_mac.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/rsa.h>
 #include <openssl/x509.h>
 
 #ifdef USE_TPM_CERTIFICATE
@@ -1119,6 +1124,203 @@ class Tpm2CertManager
         }
     };
     using EsysContextPtr = std::unique_ptr<ESYS_CONTEXT, EsysContextDeleter>;
+
+    /**
+     * @brief Open an ESAPI connection to the system TPM.
+     * @return Owning pointer to the ESYS_CONTEXT, or empty on failure.
+     */
+    static EsysContextPtr openEsysContext()
+    {
+        ESYS_CONTEXT* rawCtx = nullptr;
+        if (Esys_Initialize(&rawCtx, nullptr, nullptr) != TSS2_RC_SUCCESS)
+        {
+            return {};
+        }
+        return EsysContextPtr(rawCtx);
+    }
+
+    /**
+     * @brief Map a TPM hash algorithm ID to an OpenSSL digest.
+     * @param algId TPM hash algorithm (SHA-256/384/512).
+     * @return EVP_MD, or nullptr if unsupported.
+     */
+    static const EVP_MD* tpmAlgToEvpMd(TPMI_ALG_HASH algId)
+    {
+        switch (algId)
+        {
+            case TPM2_ALG_SHA256:
+                return EVP_sha256();
+            case TPM2_ALG_SHA384:
+                return EVP_sha384();
+            case TPM2_ALG_SHA512:
+                return EVP_sha512();
+            default:
+                return nullptr;
+        }
+    }
+
+    /**
+     * @brief Get the hash algorithm embedded in a TPMT_SIGNATURE.
+     * @param sig Signature produced by the TPM.
+     * @return Hash algorithm, or TPM2_ALG_NULL for unsupported schemes.
+     */
+    static TPMI_ALG_HASH hashAlgFromSig(const TPMT_SIGNATURE& sig)
+    {
+        switch (sig.sigAlg)
+        {
+            case TPM2_ALG_ECDSA:
+                return sig.signature.ecdsa.hash;
+            case TPM2_ALG_RSASSA:
+                return sig.signature.rsassa.hash;
+            case TPM2_ALG_RSAPSS:
+                return sig.signature.rsapss.hash;
+            default:
+                return TPM2_ALG_NULL;
+        }
+    }
+
+    /**
+     * @brief Build a TPM2B_PUBLIC for an OpenSSL public key so that it can be
+     * loaded with Esys_LoadExternal for signature verification.
+     * @param pkey RSA or EC public key.
+     * @param hashAlg Hash algorithm used with the key.
+     * @param sigAlg Signature algorithm (TPM2_ALG_RSAPSS selects PSS for RSA).
+     * @param out Populated on success.
+     * @return true on success, false for unsupported or malformed keys.
+     */
+    static bool buildTpmPublic(EVP_PKEY* pkey, TPMI_ALG_HASH hashAlg,
+                               TPM2_ALG_ID sigAlg, TPM2B_PUBLIC& out)
+    {
+        using BigNumPtr = std::unique_ptr<BIGNUM, decltype(&BN_free)>;
+
+        if (pkey == nullptr)
+        {
+            return false;
+        }
+
+        out = {};
+        TPMT_PUBLIC& area = out.publicArea;
+        area.nameAlg = hashAlg;
+        area.objectAttributes =
+            TPMA_OBJECT_SIGN_ENCRYPT | TPMA_OBJECT_USERWITHAUTH;
+
+        const int keyType = EVP_PKEY_base_id(pkey);
+
+        if (keyType == EVP_PKEY_EC)
+        {
+            const EC_KEY* ecKey = EVP_PKEY_get0_EC_KEY(pkey);
+            if (ecKey == nullptr)
+            {
+                LOG_ERROR("Peer EC key is missing");
+                return false;
+            }
+            const EC_GROUP* group = EC_KEY_get0_group(ecKey);
+            const EC_POINT* point = EC_KEY_get0_public_key(ecKey);
+            if (group == nullptr || point == nullptr)
+            {
+                LOG_ERROR("Peer EC key has no group or public point");
+                return false;
+            }
+
+            // Only named NIST curves are supported; explicit-parameter
+            // curves report NID_undef and are rejected.
+            area.type = TPM2_ALG_ECC;
+            auto& ecc = area.parameters.eccDetail;
+            ecc.symmetric.algorithm = TPM2_ALG_NULL;
+            ecc.scheme.scheme = TPM2_ALG_ECDSA;
+            ecc.scheme.details.ecdsa.hashAlg = hashAlg;
+            ecc.kdf.scheme = TPM2_ALG_NULL;
+            switch (EC_GROUP_get_curve_name(group))
+            {
+                case NID_X9_62_prime256v1:
+                    ecc.curveID = TPM2_ECC_NIST_P256;
+                    break;
+                case NID_secp384r1:
+                    ecc.curveID = TPM2_ECC_NIST_P384;
+                    break;
+                case NID_secp521r1:
+                    ecc.curveID = TPM2_ECC_NIST_P521;
+                    break;
+                default:
+                    LOG_ERROR("Unsupported EC curve for TPM verification");
+                    return false;
+            }
+
+            BigNumPtr x{BN_new(), &BN_free};
+            BigNumPtr y{BN_new(), &BN_free};
+            if (!x || !y ||
+                EC_POINT_get_affine_coordinates(group, point, x.get(), y.get(),
+                                                nullptr) != 1)
+            {
+                LOG_ERROR("Failed to get EC public point coordinates");
+                return false;
+            }
+
+            // Coordinate width comes from the peer key's curve and must fit
+            // the TPM buffers.
+            auto& pub = area.unique.ecc;
+            const int coordLen = (EC_GROUP_get_degree(group) + 7) / 8;
+            if (coordLen <= 0 ||
+                std::cmp_greater(coordLen, sizeof(pub.x.buffer)) ||
+                std::cmp_greater(coordLen, sizeof(pub.y.buffer)))
+            {
+                LOG_ERROR("EC coordinate length {} does not fit TPM buffer",
+                          coordLen);
+                return false;
+            }
+            if (BN_bn2binpad(x.get(), pub.x.buffer, coordLen) != coordLen ||
+                BN_bn2binpad(y.get(), pub.y.buffer, coordLen) != coordLen)
+            {
+                LOG_ERROR("EC coordinate does not fit {} bytes", coordLen);
+                return false;
+            }
+            pub.x.size = static_cast<UINT16>(coordLen);
+            pub.y.size = static_cast<UINT16>(coordLen);
+            return true;
+        }
+
+        if (keyType == EVP_PKEY_RSA)
+        {
+            const RSA* rsaKey = EVP_PKEY_get0_RSA(pkey);
+            const BIGNUM* modulus =
+                (rsaKey != nullptr) ? RSA_get0_n(rsaKey) : nullptr;
+            if (modulus == nullptr)
+            {
+                LOG_ERROR("Peer RSA key has no modulus");
+                return false;
+            }
+
+            // The modulus is peer supplied; make sure it fits the TPM buffer.
+            auto& pub = area.unique.rsa;
+            const int modLen = BN_num_bytes(modulus);
+            if (modLen <= 0 || std::cmp_greater(modLen, sizeof(pub.buffer)))
+            {
+                LOG_ERROR("RSA modulus length {} does not fit TPM buffer",
+                          modLen);
+                return false;
+            }
+
+            area.type = TPM2_ALG_RSA;
+            auto& rsa = area.parameters.rsaDetail;
+            rsa.symmetric.algorithm = TPM2_ALG_NULL;
+            rsa.scheme.scheme =
+                (sigAlg == TPM2_ALG_RSAPSS) ? TPM2_ALG_RSAPSS : TPM2_ALG_RSASSA;
+            rsa.scheme.details.rsassa.hashAlg = hashAlg;
+            rsa.keyBits = static_cast<UINT16>(modLen * 8);
+            rsa.exponent = 0;
+
+            if (BN_bn2binpad(modulus, pub.buffer, modLen) != modLen)
+            {
+                LOG_ERROR("Failed to export RSA modulus");
+                return false;
+            }
+            pub.size = static_cast<UINT16>(modLen);
+            return true;
+        }
+
+        return false;
+    }
+
 #endif
 
     static boost::system::error_code readCertificateFromTPMNV(
@@ -1138,14 +1340,13 @@ class Tpm2CertManager
         }
         auto nvHandle = static_cast<TPMI_RH_NV_INDEX>(parsed);
 
-        ESYS_CONTEXT* rawCtx = nullptr;
-        if (Esys_Initialize(&rawCtx, nullptr, nullptr) != TSS2_RC_SUCCESS)
+        EsysContextPtr ctx = openEsysContext();
+        if (!ctx)
         {
             LOG_ERROR("Failed to initialize ESAPI context");
             return boost::system::errc::make_error_code(
                 boost::system::errc::io_error);
         }
-        EsysContextPtr ctx(rawCtx);
 
         ESYS_TR nv = ESYS_TR_NONE;
         if (Esys_TR_FromTPMPublic(ctx.get(), nvHandle, ESYS_TR_NONE,

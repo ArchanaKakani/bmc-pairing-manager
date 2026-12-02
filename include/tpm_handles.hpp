@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 // ---------------------------------------------------------------------------
 // TPM2 persistent handle and NV index constants for BMC mTLS certificates.
 // These must match the handles used when provisioning keys/certs into the TPM.
@@ -17,6 +19,10 @@
 // Local CA signing key (issues server/client entity certs) — no spec-defined
 // index, kept at the original well-known handle:
 //   8100 0001h  Attestation CA Key
+//
+// TPM quote signing key (AK) used for the SPDM measurement quote — no
+// spec-defined index:
+//   8100 0001h  Quote signing key
 // ---------------------------------------------------------------------------
 
 // NV indices
@@ -32,6 +38,10 @@ inline constexpr const char* TPM_CLIENT_KEY_HANDLE = "0x81000192";
 
 // Local attestation CA signing key (not spec-assigned)
 inline constexpr const char* TPM_CA_KEY_HANDLE = "0x81000001";
+
+// TPM quote signing key (not spec-assigned). Numeric because it is used
+// directly with the ESYS API, not as a provider URI.
+inline constexpr uint32_t TPM_QUOTE_SIGNING_KEY_HANDLE = 0x81000001;
 
 // Aliases used by ssl_functions.hpp: CA cert for the server chain is the
 // same as the Peer Root CA NV index.

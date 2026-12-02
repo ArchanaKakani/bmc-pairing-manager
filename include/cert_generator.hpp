@@ -1184,6 +1184,38 @@ EVP_PKEYPtr getPublicKeyFromCert(const openssl_ptr<X509, X509_free>& cert)
     }
     return pkey;
 }
+/**
+ * @brief Extract the public key from a PEM string holding either a certificate
+ * (or chain) or a bare public key.
+ *
+ * For a certificate chain the key of the last certificate is returned.
+ * @param pem PEM encoded certificate(s) or public key.
+ * @return Public key, or an empty pointer on failure.
+ */
+inline EVP_PKEYPtr getPublicKeyFromPem(const std::string& pem)
+{
+    BIOPtr bio =
+        makeBIOPtr(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+    if (!bio)
+    {
+        return makeEVPPKeyPtr(nullptr);
+    }
+
+    X509Ptr last = makeX509Ptr(nullptr);
+    while (X509* cert = PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr))
+    {
+        last = makeX509Ptr(cert);
+    }
+    if (last)
+    {
+        return getPublicKeyFromCert(last);
+    }
+
+    ERR_clear_error();
+    BIO_reset(bio.get());
+    return makeEVPPKeyPtr(
+        PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr));
+}
 std::string getPublicKeyStringFromCert(X509Ptr signcert)
 {
     if (!signcert)

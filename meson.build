@@ -9,7 +9,6 @@ openssl_dep = dependency('openssl', version: '>= 3.0', required: true)
 sdeventplus_dep = dependency('sdeventplus')
 sdbusplus_dep = dependency('sdbusplus')
 dbus_interfaces_dep = dependency('phosphor-dbus-interfaces')
-phosphor_logging_dep = dependency('phosphor-logging', required: true)
 
 # ---------------------------------------------------------------------------
 # sdbusplus version detection
@@ -48,7 +47,6 @@ bmc_pairing_manager_dep = declare_dependency(
         openssl_dep,
         boost_dep,
         dbus_interfaces_dep,
-        phosphor_logging_dep,
     ],
     include_directories: ['include'],
 )
@@ -63,23 +61,20 @@ configure_file(
     install: true,
     install_dir: dependency('systemd').get_variable('systemdsystemunitdir'),
 )
-if get_option('use_tpm_certificate')
-    add_project_arguments('-DUSE_TPM_CERTIFICATE', language: 'cpp')
+if get_option('use_tpm_certificate') or get_option('use_spdm_attestation')
     tss2_esys_dep = dependency('tss2-esys', required: true)
     tss2_mu_dep = dependency('tss2-mu', required: true)
     bmc_pairing_manager_dep = declare_dependency(
         dependencies: [bmc_pairing_manager_dep, tss2_esys_dep, tss2_mu_dep],
     )
+    add_project_arguments('-DUSE_TPM_CERTIFICATE', language: 'cpp')
     message('certificates: using TPM-backed strategy')
-else
-    message('certificates: using filesystem strategy')
+    if get_option('use_spdm_attestation')
+        add_project_arguments('-DUSE_SPDM_ATTESTATION', language: 'cpp')
+        message('attestation: using SPDM strategy')
+    endif
 endif
-if get_option('use_spdm_attestation')
-    add_project_arguments('-DUSE_SPDM_ATTESTATION', language: 'cpp')
-    message('attestation: using SPDM strategy')
-else
-    message('attestation: using attestation stub strategy')
-endif
+
 if get_option('use_pic_controller')
     add_project_arguments('-DUSE_PIC_CONTROLLER', language: 'cpp')
     message('pic_controller: using I2CStrategy for persistence')
