@@ -10,6 +10,7 @@
 #include "beastdefs.hpp"
 #include "logger.hpp"
 #include "sdbus_calls.hpp"
+#include "spdm_measurement_parser.hpp"
 
 #include <com/ibm/Attestation/SecureExchange/SecureExchange/common.hpp>
 #include <xyz/openbmc_project/Attestation/MeasurementSet/common.hpp>
@@ -45,17 +46,7 @@ constexpr size_t platformCertSlot = 0;
 /// requested on this slot.
 constexpr size_t measurementSlot = 1;
 
-/** Reply of SPDMGetSignedMeasurements. */
-struct SignedMeasurements
-{
-    sdbuscompat::object_path certPath;
-    std::string hashAlgo;    ///< e.g. "SHA256", "SHA384"
-    std::string certPem;     ///< responder certificate (PEM)
-    std::string measurement; ///< base64 of the measurement blocks + signature
-    std::string signAlgo;    ///< e.g. "ECDSA_P256"
-    std::string version;
-    std::vector<uint8_t> opaqueData; ///< TPM quote frames, may be empty
-};
+using spdm_measurement_parser::SignedMeasurements;
 
 /**
  * Call SPDMGetSignedMeasurements for @p slotId on one MeasurementSet object.
@@ -89,7 +80,7 @@ inline net::awaitable<std::optional<SignedMeasurements>> getSignedMeasurements(
     LOG_INFO("[slot={}] version={} hashAlgo={} signAlgo={} opaque={} bytes",
              slotId, version, hashAlgo, signAlgo, opaqueData.size());
     co_return SignedMeasurements{
-        std::move(certPath),    std::move(hashAlgo), std::move(certPem),
+        certPath.str,           std::move(hashAlgo), std::move(certPem),
         std::move(measurement), std::move(signAlgo), std::move(version),
         std::move(opaqueData)};
 }
@@ -152,13 +143,15 @@ inline net::awaitable<bool> validatePlatformCertificate(
  *
  * The platform certificate is validated first. If that fails, processing
  * stops and slot 1 is not requested. Slot 1 must return a certificate and a
- * non-empty measurement.
+ * non-empty measurement. The opaque data is parsed into TPM quote frames and
+ * the other fields are kept as received, in a
+ * spdm_measurement_parser::Measurement.
  *
- * @return the slot 1 reply, or std::nullopt if processing stopped.
+ * @return the measurement, or std::nullopt if processing stopped.
  */
-inline net::awaitable<std::optional<SignedMeasurements>> getMeasurement(
-    std::shared_ptr<sdbusplus::asio::connection> conn, std::string service,
-    std::string objPath)
+inline net::awaitable<std::optional<spdm_measurement_parser::Measurement>>
+    getMeasurement(std::shared_ptr<sdbusplus::asio::connection> conn,
+                   std::string service, std::string objPath)
 {
     if (!co_await validatePlatformCertificate(conn, service, objPath))
     {
@@ -173,7 +166,19 @@ inline net::awaitable<std::optional<SignedMeasurements>> getMeasurement(
                   objPath);
         co_return std::nullopt;
     }
-    co_return reply;
+
+    auto measurement =
+        spdm_measurement_parser::parseMeasurement(std::move(*reply));
+    if (!measurement)
+    {
+        LOG_ERROR("MeasurementFailed: slot 1 opaque data parsing failed "
+                  "({}): {}",
+                  measurement.error(), objPath);
+        co_return std::nullopt;
+    }
+    LOG_INFO("Parsed {} TPM quote(s) from {}", measurement->quotes.size(),
+             objPath);
+    co_return std::move(*measurement);
 }
 
 /**
