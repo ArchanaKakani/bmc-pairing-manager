@@ -9,6 +9,7 @@
 #include "beastdefs.hpp"
 #include "logger.hpp"
 #include "sdbus_calls.hpp"
+#include "spdm_measurement_parser.hpp"
 
 #include <xyz/openbmc_project/Attestation/MeasurementSet/common.hpp>
 
@@ -144,13 +145,15 @@ inline net::awaitable<bool> validatePlatformCertificate(
  *
  * The platform certificate is validated first. If that fails, processing
  * stops and slot 1 is not requested. Slot 1 must return a certificate and a
- * non-empty measurement.
+ * non-empty measurement. The opaque data is parsed into TPM quote frames and
+ * the other fields are kept as received, in a
+ * spdm_measurement_parser::Measurement.
  *
- * @return the slot 1 reply, or std::nullopt if processing stopped.
+ * @return the measurement, or std::nullopt if processing stopped.
  */
-inline net::awaitable<std::optional<SignedMeasurements>> getMeasurement(
-    std::shared_ptr<sdbusplus::asio::connection> conn, std::string service,
-    std::string objPath)
+inline net::awaitable<std::optional<spdm_measurement_parser::Measurement>>
+    getMeasurement(std::shared_ptr<sdbusplus::asio::connection> conn,
+                   std::string service, std::string objPath)
 {
     if (!co_await validatePlatformCertificate(conn, service, objPath))
     {
@@ -165,7 +168,22 @@ inline net::awaitable<std::optional<SignedMeasurements>> getMeasurement(
                   objPath);
         co_return std::nullopt;
     }
-    co_return reply;
+
+    std::string error;
+    auto measurement = spdm_measurement_parser::parseMeasurement(
+        std::move(reply->measurement), reply->opaqueData,
+        std::move(reply->certPem), std::move(reply->hashAlgo),
+        std::move(reply->version), error);
+    if (!measurement)
+    {
+        LOG_ERROR("MeasurementFailed: slot 1 opaque data parsing failed "
+                  "({}): {}",
+                  error, objPath);
+        co_return std::nullopt;
+    }
+    LOG_INFO("Parsed {} TPM quote(s) from {}", measurement->quotes.size(),
+             objPath);
+    co_return measurement;
 }
 } // namespace spdm_measurement
 } // namespace NSNAME
