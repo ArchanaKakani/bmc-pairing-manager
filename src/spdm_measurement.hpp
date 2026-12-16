@@ -2,7 +2,8 @@
 /**
  * @file spdm_measurement.hpp
  * @brief Fetches signed SPDM measurements from the responder(s) exposed by
- *        spdmd over D-Bus (xyz.openbmc_project.Attestation.MeasurementSet).
+ *        spdmd over D-Bus (xyz.openbmc_project.Attestation.MeasurementSet),
+ *        and exchanges application data with them (ExchangeAppData).
  *
  * To be used by SpdmAttestationStrategy (spdm_attestation.hpp).
  */
@@ -10,6 +11,7 @@
 #include "logger.hpp"
 #include "sdbus_calls.hpp"
 
+#include <com/ibm/Attestation/SecureExchange/SecureExchange/common.hpp>
 #include <xyz/openbmc_project/Attestation/MeasurementSet/common.hpp>
 
 #include <array>
@@ -26,6 +28,12 @@ namespace spdm_measurement
 {
 using MeasurementSetCommon =
     sdbusplus::common::xyz::openbmc_project::attestation::MeasurementSet;
+using SecureExchangeCommon =
+    sdbusplus::common::com::ibm::attestation::secure_exchange::SecureExchange;
+
+/** @brief D-Bus object path on which spdmd hosts ExchangeAppData. */
+constexpr auto secureExchangePath =
+    "/com/ibm/Attestation/SecureExchange/SecureExchange";
 
 /// SPDM measurement indices requested from the responder. Index 0 is the
 /// "total count" sentinel and must not be mixed with specific indices.
@@ -166,6 +174,38 @@ inline net::awaitable<std::optional<SignedMeasurements>> getMeasurement(
         co_return std::nullopt;
     }
     co_return reply;
+}
+
+/**
+ * @brief Exchange application data with the responder (requester side).
+ *
+ * Calls ExchangeAppData on the SecureExchange object hosted by spdmd at
+ * secureExchangePath.
+ *
+ * @param[in] conn     D-Bus connection.
+ * @param[in] service  D-Bus service hosting the SecureExchange object (spdmd).
+ *
+ * @return true if the exchange completed, false on a D-Bus error.
+ */
+inline net::awaitable<bool> exchangeAppData(
+    std::shared_ptr<sdbusplus::asio::connection> conn, std::string service)
+{
+    LOG_INFO("ExchangeAppData: calling {}.{} on {} (svc {})",
+             SecureExchangeCommon::interface,
+             SecureExchangeCommon::method_names::exchange_app_data,
+             secureExchangePath, service);
+
+    auto [ec] = co_await awaitable_dbus_method_call_void(
+        *conn, service, secureExchangePath, SecureExchangeCommon::interface,
+        SecureExchangeCommon::method_names::exchange_app_data);
+    if (ec)
+    {
+        LOG_ERROR("ExchangeAppData failed on {}: {}", secureExchangePath,
+                  ec.message());
+        co_return false;
+    }
+    LOG_INFO("ExchangeAppData completed on {}", secureExchangePath);
+    co_return true;
 }
 } // namespace spdm_measurement
 } // namespace NSNAME

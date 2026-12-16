@@ -15,7 +15,8 @@ namespace NSNAME
  *
  * attest() validates the platform certificate (SPDM slot 0) and then gets the
  * measurement (SPDM slot 1) of every MeasurementSet responder. The
- * measurements are not validated yet.
+ * measurements are not validated yet. For each responder, application data is
+ * then exchanged over the SPDM secure session (ExchangeAppData).
  */
 struct SpdmAttestationStrategy
 {
@@ -32,14 +33,22 @@ struct SpdmAttestationStrategy
 
         for (const auto& [objPath, serviceMap] : subtree)
         {
-            if (serviceMap.empty())
+            // We assume a MeasurementSet object is owned by exactly one
+            // service (spdmd), so the first entry is the responder.
+            if (serviceMap.size() != 1)
             {
-                LOG_ERROR("No owning service for {}", objPath);
+                LOG_ERROR(
+                    "{} has {} services, expected 1. Using only the first: {}",
+                    objPath, serviceMap.size(), serviceMap.begin()->first);
+            }
+            const auto& service = serviceMap.begin()->first;
+            auto measurement = co_await spdm_measurement::getMeasurement(
+                conn, service, objPath);
+            if (!measurement)
+            {
                 co_return false;
             }
-            auto measurement = co_await spdm_measurement::getMeasurement(
-                conn, serviceMap.begin()->first, objPath);
-            if (!measurement)
+            if (!co_await spdm_measurement::exchangeAppData(conn, service))
             {
                 co_return false;
             }
