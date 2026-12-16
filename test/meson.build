@@ -27,3 +27,13 @@ test_sdbus_calls = executable(
 )
 
 test('sdbus_calls_tests', test_sdbus_calls)
+
+# Test for spdm_measurement_parser.hpp
+test_spdm_measurement_parser = executable(
+    'test_spdm_measurement_parser',
+    'test_spdm_measurement_parser.cpp',
+    dependencies: test_deps,
+    include_directories: include_directories('../include'),
+)
+
+test('spdm_measurement_parser_tests', test_spdm_measurement_parser)
