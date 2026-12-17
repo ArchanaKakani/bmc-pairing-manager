@@ -1,9 +1,11 @@
 #pragma once
+#ifdef USE_SPDM_ATTESTATION
 #include "beastdefs.hpp"
 #include "dbusproperty_watcher.hpp"
 #include "logger.hpp"
 #include "sdbus_calls.hpp"
 #include "spdm_measurement.hpp"
+#include "spdm_measurement_validator.hpp"
 
 #include <format>
 #include <memory>
@@ -21,15 +23,20 @@ namespace spdm_attestation
 constexpr auto secureDataExchangedPath = "/org/dmtf/SecureExchange";
 constexpr auto secureDataExchangedIntf = "org.dmtf.SecureExchange";
 constexpr auto secureDataExchangedSignal = "SecureDataExchanged";
+
+/// PEM file with the root CA that the responder certificate chain must end at.
+/// Fixed for testing.
+constexpr auto trustAnchorPath = "/etc/ssl/certs/authority/root_ca_cert.pem";
 } // namespace spdm_attestation
 
 /**
  * Strategy that performs attestation by calling SPDM directly.
  *
- * attest() validates the platform certificate (SPDM slot 0) and then gets the
- * measurement (SPDM slot 1) of every MeasurementSet responder. The
- * measurements are not validated yet. For each responder, application data is
- * then exchanged over the SPDM secure session (ExchangeAppData).
+ * attest() validates the platform certificate (SPDM slot 0), gets the
+ * measurement (SPDM slot 1) of every MeasurementSet responder and validates
+ * it: the certificate chain against the trust anchor and the TPM quotes
+ * against the local TPM. For each responder, application data is then
+ * exchanged over the SPDM secure session (ExchangeAppData).
  */
 struct SpdmAttestationStrategy
 {
@@ -44,6 +51,8 @@ struct SpdmAttestationStrategy
             co_return false;
         }
 
+        const SpdmMeasurementValidator validator{
+            spdm_attestation::trustAnchorPath};
         for (const auto& [objPath, serviceMap] : subtree)
         {
             // We assume a MeasurementSet object is owned by exactly one
@@ -59,6 +68,14 @@ struct SpdmAttestationStrategy
                 conn, service, objPath);
             if (!measurement)
             {
+                co_return false;
+            }
+            std::string error;
+            if (!validator.validate(*measurement, error))
+            {
+                LOG_ERROR("AttestationFailed: measurement of {} is not "
+                          "valid: {}",
+                          objPath, error);
                 co_return false;
             }
             if (!co_await spdm_measurement::exchangeAppData(conn, service))
@@ -114,3 +131,4 @@ struct SpdmAttestationStrategy
     }
 };
 } // namespace NSNAME
+#endif // USE_SPDM_ATTESTATION

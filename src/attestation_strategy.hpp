@@ -3,13 +3,16 @@
 #include "dbusproperty_watcher.hpp"
 #include "logger.hpp"
 #include "sdbus_calls.hpp"
-#include "spdm_attestation.hpp"
 
 #include <chrono>
 #include <format>
 #include <memory>
 #include <optional>
 #include <string>
+
+#ifdef USE_SPDM_ATTESTATION
+#include "spdm_attestation.hpp"
+#endif
 
 namespace NSNAME
 {
