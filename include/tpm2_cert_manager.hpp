@@ -6,7 +6,7 @@
 #include <openssl/rand.h>
 #include <openssl/x509.h>
 
-#ifdef USE_TPM_CERTIFICATE
+#if defined(USE_TPM_CERTIFICATE)
 #include <tss2/tss2_esys.h>
 #endif
 
@@ -1094,7 +1094,7 @@ class Tpm2CertManager
     //     return boost::system::error_code{};
     // }
 
-#ifdef USE_TPM_CERTIFICATE
+#if defined(USE_TPM_CERTIFICATE) || defined(USE_SPDM_ATTESTATION)
     /** @brief Deleter for buffers allocated by the TSS ESAPI (Esys_Free) */
     struct EsysFreeDeleter
     {
@@ -1119,6 +1119,40 @@ class Tpm2CertManager
         }
     };
     using EsysContextPtr = std::unique_ptr<ESYS_CONTEXT, EsysContextDeleter>;
+
+    /**
+     * @brief Open an ESAPI connection to the system TPM.
+     * @return Owning pointer to the ESYS_CONTEXT, or empty on failure.
+     */
+    static EsysContextPtr openEsysContext()
+    {
+        ESYS_CONTEXT* rawCtx = nullptr;
+        if (Esys_Initialize(&rawCtx, nullptr, nullptr) != TSS2_RC_SUCCESS)
+        {
+            return {};
+        }
+        return EsysContextPtr(rawCtx);
+    }
+
+    /**
+     * @brief Parse a TPM handle string (e.g. "0x81000001") for the ESAPI.
+     * @param text   Handle as in tpm_handles.hpp.
+     * @param handle Receives the numeric handle.
+     * @return true if the whole string is a valid 32 bit number.
+     */
+    static bool parseHandle(const std::string& text, uint32_t& handle)
+    {
+        errno = 0;
+        char* end = nullptr;
+        unsigned long parsed = strtoul(text.c_str(), &end, 0);
+        if (errno != 0 || end == text.c_str() || *end != '\0' ||
+            parsed > UINT32_MAX)
+        {
+            return false;
+        }
+        handle = static_cast<uint32_t>(parsed);
+        return true;
+    }
 #endif
 
     static boost::system::error_code readCertificateFromTPMNV(
@@ -1126,11 +1160,8 @@ class Tpm2CertManager
     {
 #ifdef USE_TPM_CERTIFICATE
         // Parse the NV index string (e.g. "0x1500002") into a TPM handle.
-        errno = 0;
-        char* end = nullptr;
-        unsigned long parsed = strtoul(nvIndex.c_str(), &end, 0);
-        if (errno != 0 || end == nvIndex.c_str() || *end != '\0' ||
-            parsed > UINT32_MAX)
+        uint32_t parsed = 0;
+        if (!parseHandle(nvIndex, parsed))
         {
             LOG_ERROR("Invalid TPM NV index {}", nvIndex);
             return boost::system::errc::make_error_code(
@@ -1138,14 +1169,13 @@ class Tpm2CertManager
         }
         auto nvHandle = static_cast<TPMI_RH_NV_INDEX>(parsed);
 
-        ESYS_CONTEXT* rawCtx = nullptr;
-        if (Esys_Initialize(&rawCtx, nullptr, nullptr) != TSS2_RC_SUCCESS)
+        EsysContextPtr ctx = openEsysContext();
+        if (!ctx)
         {
             LOG_ERROR("Failed to initialize ESAPI context");
             return boost::system::errc::make_error_code(
                 boost::system::errc::io_error);
         }
-        EsysContextPtr ctx(rawCtx);
 
         ESYS_TR nv = ESYS_TR_NONE;
         if (Esys_TR_FromTPMPublic(ctx.get(), nvHandle, ESYS_TR_NONE,

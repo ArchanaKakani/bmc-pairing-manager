@@ -61,21 +61,20 @@ configure_file(
     install: true,
     install_dir: dependency('systemd').get_variable('systemdsystemunitdir'),
 )
-if get_option('use_tpm_certificate')
-    add_project_arguments('-DUSE_TPM_CERTIFICATE', language: 'cpp')
-    tss2_esys_dep = dependency('tss2-esys', required: true)
+if get_option('use_tpm_certificate') or get_option('use_spdm_attestation')
     bmc_pairing_manager_dep = declare_dependency(
-        dependencies: [bmc_pairing_manager_dep, tss2_esys_dep],
+        dependencies: [
+            bmc_pairing_manager_dep,
+            dependency('tss2-esys', required: true),
+            dependency('tss2-mu', required: true),
+        ],
     )
+    add_project_arguments('-DUSE_TPM_CERTIFICATE', language: 'cpp')
     message('certificates: using TPM-backed strategy')
-else
-    message('certificates: using filesystem strategy')
-endif
-if get_option('use_spdm_attestation')
-    add_project_arguments('-DUSE_SPDM_ATTESTATION', language: 'cpp')
-    message('attestation: using SPDM strategy')
-else
-    message('attestation: using attestation stub strategy')
+    if get_option('use_spdm_attestation')
+        add_project_arguments('-DUSE_SPDM_ATTESTATION', language: 'cpp')
+        message('attestation: using SPDM strategy')
+    endif
 endif
 if get_option('use_pic_controller')
     add_project_arguments('-DUSE_PIC_CONTROLLER', language: 'cpp')

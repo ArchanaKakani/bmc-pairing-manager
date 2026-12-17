@@ -17,6 +17,10 @@
 // Local CA signing key (issues server/client entity certs) — no spec-defined
 // index, kept at the original well-known handle:
 //   8100 0001h  Attestation CA Key
+//
+// TPM quote signing key used to take the local quote that the SPDM
+// responder quote is compared with:
+//   01C1 0182h  Quote signing key
 // ---------------------------------------------------------------------------
 
 // NV indices
@@ -32,6 +36,9 @@ inline constexpr const char* TPM_CLIENT_KEY_HANDLE = "0x81000192";
 
 // Local attestation CA signing key (not spec-assigned)
 inline constexpr const char* TPM_CA_KEY_HANDLE = "0x81000001";
+
+// TPM quote signing key (not spec-assigned)
+inline constexpr const char* TPM_QUOTE_SIGNING_KEY_HANDLE = "0x01C10182";
 
 // Aliases used by ssl_functions.hpp: CA cert for the server chain is the
 // same as the Peer Root CA NV index.
