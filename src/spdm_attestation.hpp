@@ -5,11 +5,24 @@
 #include "sdbus_calls.hpp"
 #include "spdm_measurement.hpp"
 
+#include <format>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace NSNAME
 {
+namespace spdm_attestation
+{
+/**
+ * SecureDataExchanged is emitted by the SPDM responder after it stores the
+ * application data sent by the requester.
+ */
+constexpr auto secureDataExchangedPath = "/org/dmtf/SecureExchange";
+constexpr auto secureDataExchangedIntf = "org.dmtf.SecureExchange";
+constexpr auto secureDataExchangedSignal = "SecureDataExchanged";
+} // namespace spdm_attestation
+
 /**
  * Strategy that performs attestation by calling SPDM directly.
  *
@@ -47,13 +60,48 @@ struct SpdmAttestationStrategy
         co_return true;
     }
 
+    /**
+     * Responder side: the requester's exchange completed once the
+     * SecureDataExchanged signal is emitted. Report it to @c handler as a
+     * successful attestation (true).
+     *
+     * The signal carries no payload: the SPDM responder emits it after it
+     * has stored the application data sent by the requester. There is
+     * therefore no value to read from the message.
+     */
     static void watchAttestationState(
-        [[maybe_unused]] net::io_context& ioc,
-        [[maybe_unused]] const std::shared_ptr<sdbusplus::asio::connection>&
-            conn,
-        [[maybe_unused]] WatchHandler<bool> auto handler)
+        net::io_context& ioc,
+        const std::shared_ptr<sdbusplus::asio::connection>& conn,
+        WatchHandler<bool> auto handler)
     {
-        LOG_ERROR("SPDM attestation state watcher is not implemented");
+        LOG_INFO("Watching {} signal on {} ({})",
+                 spdm_attestation::secureDataExchangedSignal,
+                 spdm_attestation::secureDataExchangedIntf,
+                 spdm_attestation::secureDataExchangedPath);
+        DbusSignalWatcher<sdbusplus::message_t>::watch(
+            ioc, conn,
+            [handler = std::move(handler)](
+                boost::system::error_code ec,
+                const std::optional<sdbusplus::message_t>& msg) {
+                if (ec || !msg)
+                {
+                    LOG_ERROR("{} watch failed: {}",
+                              spdm_attestation::secureDataExchangedSignal,
+                              ec.message());
+                    return handler(ec, std::nullopt);
+                }
+                LOG_INFO("{} signal received on {} - attestation succeeded",
+                         spdm_attestation::secureDataExchangedSignal,
+                         spdm_attestation::secureDataExchangedIntf);
+                // The SPDM responder sends no data in this signal. Its
+                // arrival alone means success, so true is not read from the
+                // message but sent as the signal is received.
+                return handler(ec, std::optional<bool>(true));
+            },
+            std::format("type='signal',path='{}',interface='{}',member='{}'",
+                        spdm_attestation::secureDataExchangedPath,
+                        spdm_attestation::secureDataExchangedIntf,
+                        spdm_attestation::secureDataExchangedSignal));
     }
 };
 } // namespace NSNAME
